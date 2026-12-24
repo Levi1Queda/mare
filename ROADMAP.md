@@ -4,7 +4,7 @@ Plano de estabilização do Maré. As versões indicam a ordem de entrega. Cada 
 
 **Meta da 1.0** — Usar o Maré diariamente com aplicativos Wayland nativos, preservando as larguras das colunas, o acesso às janelas e o controle da sessão ao trocar de workspace, monitor ou terminal virtual.
 
-O fork do neuSWC é a referência para a 1.0. O upstream deve continuar compilando e passando nos testes das funções compartilhadas. As diferenças ficam explícitas no [README](README.md). A sweetbar continua opcional.
+O fork do neuSWC é a referência para a 1.0. O upstream deve continuar compilando e passando nos testes das funções compartilhadas. As diferenças ficam explícitas no [README](README.md). A marebar continua opcional.
 
 ## 0.1.1 · Base inicial
 
@@ -35,7 +35,7 @@ O fork do neuSWC é a referência para a 1.0. O upstream deve continuar compilan
 ## 0.4 · Recuperar a sessão e os dispositivos
 
 - [ ] Iniciar por TTY e gerenciador de login. Trocar de terminal virtual e voltar, suspender e retomar, desconectar e reconectar teclado e mouse.
-- [ ] Testar a sessão sem sweetbar, com encerramento inesperado da barra e com falha ao abrir o terminal ou launcher. Confirmar que os atalhos restantes funcionam e os erros identificam o programa.
+- [ ] Testar a sessão sem marebar, com encerramento inesperado da barra e com falha ao abrir o terminal ou launcher. Confirmar que os atalhos restantes funcionam e os erros identificam o programa.
 - [ ] Encerrar pelo atalho e por SIGTERM. Conferir a liberação dos dispositivos, a limpeza do FIFO da barra e o início imediato de uma nova sessão.
 
 **Saída** — Completar a sequência em hardware real, registrar GPU, driver e gerenciador de seat e verificar imagem, foco e entrada após cada retorno.
@@ -50,7 +50,7 @@ O fork do neuSWC é a referência para a 1.0. O upstream deve continuar compilan
 
 ## 0.9 · Congelar a interface e validar a distribuição
 
-- [ ] Documentar o que será mantido na série 1.x para CLI, variáveis de ambiente, configuração em C e comunicação com a sweetbar. Incluir exemplos de troca de teclado, terminal e atalhos e instruções de migração.
+- [ ] Documentar o que será mantido na série 1.x para CLI, variáveis de ambiente, configuração em C e comunicação com a marebar. Incluir exemplos de troca de teclado, terminal e atalhos e instruções de migração.
 - [ ] Gerar o pacote com `make dist`, extrair em diretório limpo e compilar as duas variantes sem rede, com dependências de sistema instaladas. Testar instalação e remoção em `DESTDIR` temporário e conferir arquivos e licenças.
 - [ ] Comparar cinco execuções de `make bench` por variante com a 0.1.1 na mesma máquina. Registrar medianas de RSS e CPU por troca de foco. Investigar pioras acima de 10%. Avaliar fluidez em monitor físico separadamente.
 

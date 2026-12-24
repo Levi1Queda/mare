@@ -4,12 +4,12 @@
 
 Ink green on cream paper. The first two windows sit to the left of Yusuke's
 Spirit Gun. A third window or **Super+R** brings back scrolling columns.
-**Super+M** maximizes the current window. **Super+B** toggles sweetbar.
+**Super+M** maximizes the current window. **Super+B** toggles marebar.
 
 ## Run
 
 Build with the dependencies for [Maré](../../README.md) and its bundled
-sweetbar. To use a compatible checkout, set `SWEETBAR_SRC` to its absolute
+marebar. To use a compatible checkout, set `MAREBAR_SRC` to its absolute
 path. Install swaybg, Foot,
 Fuzzel and Python 3.10+. Tested with Foot 1.28 and Fuzzel 1.15. The clock
 also uses GTK 3, gtk-layer-shell, PyGObject and Pycairo. To skip it,
@@ -31,7 +31,7 @@ Fuzzel configuration without starting a session.
   to show system information. Run it again in any themed terminal.
   Pass a command like `yuyu foot nano` to replace the opening terminal.
 - **Super+D** or a left click on the center title opens Fuzzel.
-  Right-click for Foot. Older sweetbar builds show a text title.
+  Right-click for Foot. Older marebar builds show a text title.
 - Click the time to switch date formats. The analog clock updates each
   minute and stays below the windows on the first display.
 - **Super+Shift+E** ends the session.

@@ -16,7 +16,7 @@ if [ "${1:-}" = --check ]; then
 fi
 export ONDAS ONDAS_FOOT ONDAS_FUZZEL
 export PATH="$ONDAS/bin:$PATH"
-export SWEETBAR="$ONDAS/panel"
+export MAREBAR="$ONDAS/panel"
 export GTK_THEME=Adwaita:dark
 if [ "$#" -eq 0 ]; then
 	set -- foot

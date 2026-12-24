@@ -2,15 +2,15 @@
 set -eu
 rice=$(cd "$(dirname "$0")" && pwd)
 wm=$(realpath "$rice/../..")
-bar=${SWEETBAR_SRC:-$wm/vendor/sweetbar}
+bar=${MAREBAR_SRC:-$wm/vendor/marebar}
 out=$wm/build/ondas
 if [ ! -f "$bar/Makefile" ]; then
-	echo "Set SWEETBAR_SRC to your Sweetbar checkout." >&2
+	echo "Set MAREBAR_SRC to your Marebar checkout." >&2
 	exit 1
 fi
 mkdir -p "$out"
 make -C "$wm" -f Makefile -f "$rice/profile.mk" rice="$rice" out="$out" "$out/mare"
-make -C "$bar" -f Makefile -f "$rice/profile.mk" rice="$rice" out="$out" "$out/sweetbar"
+make -C "$bar" -f Makefile -f "$rice/profile.mk" rice="$rice" out="$out" "$out/marebar"
 cp -R "$rice/bin" "$rice/ondas" "$rice/panel" "$rice/foot.ini" \
 	"$rice/fuzzel.ini" "$rice/wallpaper.png" "$rice/fonts" "$rice/fonts.conf" "$rice/README.md" "$out/"
 "$out/ondas" --check

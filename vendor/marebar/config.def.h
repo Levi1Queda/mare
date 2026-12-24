@@ -3,9 +3,9 @@ struct config cfg = {
 	.font = "monospace:pixelsize=13",
 	.title = "[]=",
 	.layout = {
-		[Left]   = "areas,menu,colunas",
+		[Left]   = "workspaces,menu,columns",
 		[Center] = "",
-		[Right]  = "status,relogio",
+		[Right]  = "status,clock",
 	},
 	.stdin_status = false,
 	.clock = { "%H:%M", "%d.%m  %H:%M" },

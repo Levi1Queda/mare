@@ -1,5 +1,5 @@
-#ifndef SWEETBAR_H
-#define SWEETBAR_H
+#ifndef MAREBAR_H
+#define MAREBAR_H
 
 #include <stdbool.h>
 #include <stdint.h>

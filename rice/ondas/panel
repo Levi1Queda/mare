@@ -2,4 +2,4 @@
 set -eu
 swaybg -i "$ONDAS/wallpaper.png" -m fill </dev/null &
 # Maré sends the toggle signal directly to this process.
-exec "$ONDAS/sweetbar"
+exec "$ONDAS/marebar"

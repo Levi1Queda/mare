@@ -95,13 +95,13 @@ void
 start_bar(struct wl_event_loop *loop)
 {
 	const char *runtime = getenv("XDG_RUNTIME_DIR");
-	const char *command = getenv("SWEETBAR");
+	const char *command = getenv("MAREBAR");
 	char pid[24];
 
 	if (!runtime || (command && !*command))
 		return;
 	if (!command)
-		command = "sweetbar";
+		command = "marebar";
 
 	snprintf(pid, sizeof pid, "%ld", (long)getpid());
 	if (snprintf(fifo, sizeof fifo, "%s/mare-%s.fifo", runtime, pid) >= (int)sizeof fifo ||

@@ -13,7 +13,7 @@ LIBS = $(shell pkg-config --libs $(PKGS))
 
 .PHONY: all clean install uninstall check
 
-all: build/sweetbar
+all: build/marebar
 
 config.h:
 	cp config.def.h $@
@@ -42,23 +42,23 @@ build/workspace.c: $(WORKSPACE_XML) | build
 build/workspace.h: $(WORKSPACE_XML) | build
 	wayland-scanner client-header $< $@
 
-build/sweetbar: $(SRC) $(PROTO) $(HEADERS) Makefile
+build/marebar: $(SRC) $(PROTO) $(HEADERS) Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCS) -o $@ $(SRC) $(PROTO) $(LDFLAGS) $(LIBS)
 
-check: build/sweetbar
-	test "$$(./build/sweetbar -v)" = "sweetbar $(VERSION)"
-	./build/sweetbar -h
-	! ./build/sweetbar -H 0
-	./build/sweetbar -s <&- 2>&1 | grep -F -- "-s requires an open standard input"
-	! ./build/sweetbar -r desconhecido
+check: build/marebar
+	test "$$(./build/marebar -v)" = "marebar $(VERSION)"
+	./build/marebar -h
+	! ./build/marebar -H 0
+	./build/marebar -s <&- 2>&1 | grep -F -- "-s requires an open standard input"
+	! ./build/marebar -r unknown
 
-install: build/sweetbar
-	install -Dm755 $< "$(DESTDIR)$(PREFIX)/bin/sweetbar"
-	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/sweetbar/LICENSE"
+install: build/marebar
+	install -Dm755 $< "$(DESTDIR)$(PREFIX)/bin/marebar"
+	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/marebar/LICENSE"
 
 uninstall:
-	rm -f "$(DESTDIR)$(PREFIX)/bin/sweetbar"
-	rm -f "$(DESTDIR)$(PREFIX)/share/licenses/sweetbar/LICENSE"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/marebar"
+	rm -f "$(DESTDIR)$(PREFIX)/share/licenses/marebar/LICENSE"
 
 clean:
 	rm -rf build

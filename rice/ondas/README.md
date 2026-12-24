@@ -8,8 +8,8 @@ scrolling layout.
 ## Run
 
 Build with the usual [Maré dependencies](../../README.md) and the
-`wayland-client` and `wayland-cursor` development files for sweetbar.
-The build uses the bundled bar. Set `SWEETBAR_SRC` to use a compatible checkout.
+`wayland-client` and `wayland-cursor` development files for marebar.
+The build uses the bundled bar. Set `MAREBAR_SRC` to use a compatible checkout.
 
 ```sh
 ./rice/ondas/build

@@ -19,7 +19,7 @@ if [ "${1:-}" = --check ]; then
 	exit
 fi
 export YUYU_FOOT YUYU_FUZZEL PATH="$YUYU/bin:$PATH"
-export SWEETBAR="$YUYU/panel"
+export MAREBAR="$YUYU/panel"
 if [ "$#" -eq 0 ]; then
 	set -- env YUYU_WELCOME=1 foot
 fi

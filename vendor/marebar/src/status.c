@@ -16,8 +16,14 @@ enum module layout[Zones][Modules + 1];
 bool
 parse_layout(void)
 {
-	static const char *names[] = {
-		"menu", "areas", "colunas", "status", "rede", "bateria", "relogio"
+	static const char *names[Modules][2] = {
+		[Menu] = { "menu" },
+		[Spaces] = { "workspaces", "areas" },
+		[Columns] = { "columns", "colunas" },
+		[Status] = { "status" },
+		[Network] = { "network", "rede" },
+		[Battery] = { "battery", "bateria" },
+		[Clock] = { "clock", "relogio" },
 	};
 	bool seen[Modules] = {0};
 	for (int z = 0; z < Zones; ++z) {
@@ -26,9 +32,12 @@ parse_layout(void)
 		while (*s) {
 			size_t len = strcspn(s, ",");
 			int i;
-			for (i = 0; i < Modules; ++i)
-				if (strlen(names[i]) == len && !strncmp(names[i], s, len))
+			for (i = 0; i < Modules; ++i) {
+				const char *name = names[i][0], *alias = names[i][1];
+				if ((strlen(name) == len && !strncmp(name, s, len)) ||
+				    (alias && strlen(alias) == len && !strncmp(alias, s, len)))
 					break;
+			}
 			if (i == Modules || seen[i])
 				return false;
 			seen[i] = true;
@@ -181,7 +190,7 @@ network(void)
 		    strcmp(value, "up"))
 			continue;
 		snprintf(file, sizeof file, "%s/%s/wireless", path, name);
-		strcpy(status.network, access(file, F_OK) ? "cabo" : "wifi");
+		strcpy(status.network, access(file, F_OK) ? "wired" : "wifi");
 		status.offline = false;
 		break;
 	}
@@ -207,7 +216,7 @@ launch(const char *command)
 	sigset_t mask;
 	pid_t pid = fork();
 	if (pid < 0)
-		perror("sweetbar: fork");
+		perror("marebar: fork");
 	if (pid)
 		return;
 	sigemptyset(&mask);
@@ -217,7 +226,7 @@ launch(const char *command)
 	if (cfg.stdin_status && !freopen("/dev/null", "r", stdin))
 		_exit(127);
 	execl("/bin/sh", "sh", "-c", command, (char *)NULL);
-	perror("sweetbar: ação");
+	perror("marebar: action");
 	_exit(127);
 }
 

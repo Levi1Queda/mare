@@ -32,7 +32,7 @@ static bool hidden;
 static void
 fail(const char *message)
 {
-	fprintf(stderr, "sweetbar: %s\n", message);
+	fprintf(stderr, "marebar: %s\n", message);
 	exit(EXIT_FAILURE);
 }
 
@@ -57,12 +57,12 @@ allocate(struct buffer *buf, int width)
 {
 	static const struct wl_buffer_listener listener = { .release = release };
 	int size = width * cfg.height * 4;
-	int fd = memfd_create("sweetbar", MFD_CLOEXEC);
+	int fd = memfd_create("marebar", MFD_CLOEXEC);
 	if (fd < 0 || ftruncate(fd, size) < 0)
-		fail("falha ao criar memória compartilhada");
+		fail("failed to create shared memory");
 	buf->pixels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (buf->pixels == MAP_FAILED)
-		fail("falha em mmap");
+		fail("mmap failed");
 	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
 	close(fd);
 	buf->object = wl_shm_pool_create_buffer(pool, 0, width, cfg.height, width * 4,
@@ -136,7 +136,7 @@ configure(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t serial,
 	(void)height;
 	zwlr_layer_surface_v1_ack_configure(layer, serial);
 	if (!width || width > 65536)
-		fail("largura de painel inválida");
+		fail("invalid panel width");
 	if ((int)width != b->width) {
 		reset_buffers(b);
 		b->width = width;
@@ -162,7 +162,7 @@ map_layer(struct bar *b)
 	b->surface = wl_compositor_create_surface(compositor);
 	wl_surface_set_user_data(b->surface, b);
 	b->layer = zwlr_layer_shell_v1_get_layer_surface(shell, b->surface, b->output->object,
-	                                                ZWLR_LAYER_SHELL_V1_LAYER_TOP, "sweetbar");
+	                                                ZWLR_LAYER_SHELL_V1_LAYER_TOP, "marebar");
 	zwlr_layer_surface_v1_add_listener(b->layer, &listener, b);
 	zwlr_layer_surface_v1_set_anchor(b->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
 	    ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | (cfg.top ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP :
@@ -180,7 +180,7 @@ add_layer_bar(struct output *out)
 {
 	struct bar *b = calloc(1, sizeof *b);
 	if (!b)
-		fail("sem memória");
+		fail("out of memory");
 	b->name = out->name;
 	b->output = out;
 	b->pointer = -1;
@@ -214,7 +214,7 @@ docked(void *data, struct swc_panel *panel, uint32_t length)
 	struct bar *b = data;
 	(void)panel;
 	if (length <= 2u * cfg.margin || length > 65536)
-		fail("largura de tela incompatível com as margens");
+		fail("output width is incompatible with margins");
 	if (b->width != (int)length - 2 * cfg.margin)
 		reset_buffers(b);
 	b->width = length - 2 * cfg.margin;
@@ -396,7 +396,7 @@ global(void *data, struct wl_registry *r, uint32_t name, const char *interface, 
 	} else if (!strcmp(interface, "swc_screen")) {
 		struct bar *b = calloc(1, sizeof *b);
 		if (!b)
-			fail("sem memória");
+			fail("out of memory");
 		b->screen = wl_registry_bind(r, name, &swc_screen_interface, SWC_SCREEN_VERSION_BASE);
 		b->pointer = -1;
 		b->name = name;
@@ -404,7 +404,7 @@ global(void *data, struct wl_registry *r, uint32_t name, const char *interface, 
 	} else if (!strcmp(interface, "wl_output")) {
 		struct output *out = calloc(1, sizeof *out);
 		if (!out)
-			fail("sem memória");
+			fail("out of memory");
 		out->object = BIND(wl_output);
 		out->name = name;
 		wl_output_set_user_data(out->object, out);
@@ -450,10 +450,10 @@ signal_fd(void)
 	sigaddset(&mask, SIGTERM);
 	signal(SIGCHLD, SIG_IGN);
 	if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0)
-		fail("falha ao bloquear sinais");
+		fail("failed to block signals");
 	int fd = signalfd(-1, &mask, SFD_CLOEXEC);
 	if (fd < 0)
-		fail("falha em signalfd");
+		fail("signalfd failed");
 	return fd;
 }
 
@@ -505,7 +505,7 @@ run(int signals)
 		if (poll(fds, LEN(fds), timeout < 0 ? -1 : timeout * 1000) < 0) {
 			if (errno == EINTR)
 				continue;
-			fail("falha em poll");
+			fail("poll failed");
 		}
 		if (fds[1].revents) {
 			struct signalfd_siginfo info;
@@ -541,7 +541,7 @@ number(const char *s, int min, int max, int base)
 	long n = strtol(s, &end, base);
 	if (end == s || *end || n < min || n > max ||
 	    (base == 16 && (strlen(s) != 6 || strspn(s, "0123456789abcdefABCDEF") != 6)))
-		fail("valor inválido, consulte sweetbar -h");
+		fail("invalid value, see marebar -h");
 	return n;
 }
 
@@ -553,13 +553,13 @@ main(int argc, char **argv)
 	while ((c = getopt(argc, argv, "hvtbnsCH:m:g:f:B:F:A:l:c:r:L:T:")) != -1) {
 		switch (c) {
 		case 'v':
-			puts("sweetbar " VERSION);
+			puts("marebar " VERSION);
 			return 0;
 		case 'h':
-			puts("sweetbar [-h|-v] [-t|-b] [-n] [-s] [-C] [-H height] [-m margin] [-g gap]\n"
+			puts("marebar [-h|-v] [-t|-b] [-n] [-s] [-C] [-H height] [-m margin] [-g gap]\n"
 			     "         [-f font] [-B RRGGBB] [-F RRGGBB] [-A RRGGBB]\n"
 			     "         [-l left] [-c center] [-r right] [-L label] [-T format]\n"
-			     "Modules: menu,areas,colunas,status,rede,bateria,relogio\n"
+			     "Modules: menu,workspaces,columns,status,network,battery,clock\n"
 			     "-t top, -b bottom, -n do not reserve space, -s read status from stdin\n"
 			     "-C center all modules in a capsule");
 			return 0;
@@ -584,22 +584,22 @@ main(int argc, char **argv)
 		}
 	}
 	if (optind != argc || !parse_layout())
-		fail("argumento ou módulo inválido ou repetido, consulte sweetbar -h");
+		fail("invalid or duplicate argument or module, see marebar -h");
 	if (cfg.height < 4 || cfg.height > 512 || cfg.interval < 1 || cfg.interval > 86400 ||
 	    cfg.tick < 1 || cfg.tick > 60 || cfg.margin < 0 || cfg.margin > 16384 ||
 	    cfg.gap < 0 || cfg.gap > 16384 || cfg.padding < 0 || cfg.padding > 1024 ||
 	    cfg.space_padding < 0 || cfg.space_padding > 1024)
-		fail("geometria ou intervalo inválido");
+		fail("invalid geometry or interval");
 	if (cfg.stdin_status && fcntl(STDIN_FILENO, F_GETFD) < 0)
 		fail("-s requires an open standard input");
 	int signals = signal_fd();
 	display = wl_display_connect(NULL);
 	if (!display)
-		fail("não foi possível conectar ao Wayland");
+		fail("could not connect to Wayland");
 	struct wl_registry *registry = wl_display_get_registry(display);
 	wl_registry_add_listener(registry, &listener, NULL);
 	if (wl_display_roundtrip(display) < 0 || !compositor || !shm)
-		fail("falha ao iniciar Wayland");
+		fail("failed to initialize Wayland");
 	if (wl_list_empty(&bars) && shell) {
 		struct output *out;
 		use_layer = true;
@@ -607,13 +607,13 @@ main(int argc, char **argv)
 			add_layer_bar(out);
 	}
 	if ((!use_layer && !manager) || wl_list_empty(&bars))
-		fail("requer swc_panel ou layer-shell v3 com monitor ativo");
+		fail("requires swc_panel or layer-shell v3 with an active output");
 	if (!font_open())
-		fail("não foi possível abrir a fonte");
+		fail("could not open font");
 	bool clean = run(signals);
 	signal(SIGCHLD, SIG_DFL);
 	if (!clean)
-		fprintf(stderr, "sweetbar: conexão Wayland interrompida\n");
+		fprintf(stderr, "marebar: Wayland connection lost\n");
 	struct bar *b, *next;
 	struct output *out, *tmp;
 	wl_list_for_each_safe(b, next, &bars, link)

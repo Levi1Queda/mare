@@ -1,19 +1,23 @@
 <img align="right" src="assets/icon.png" width="64" alt="">
 
-# Maré 0.3.0-dev
+# Maré 0.3.0-dev.1
 
 A scrolling Wayland compositor for Linux. Open two windows and each gets
 half the screen. Open a third and the viewport slides to bring it into
 view. The first two keep their widths.
 
-![The Ondas profile in Maré with two Foot terminals and sweetbar](assets/desktop.png)
+![Three columns in Maré scrolling horizontally as keyboard focus moves between them](assets/scrolling.gif)
+
+The Ondas profile shows three Foot windows. **Super+Left** and
+**Super+Right** move focus and slide the viewport to reveal the focused
+column. Each window keeps its width.
 
 The default layout has one-pixel borders, no gaps and no animation.
-The bundled [sweetbar](vendor/sweetbar/) is optional. It shows workspaces
+The bundled [Marebar](https://github.com/Levi1Queda/marebar) is optional. It shows workspaces
 and the focused column.
 
 [Ondas](rice/ondas/) pairs a three-color, dithered ocean photo with bitmap
-type, a compact sweetbar capsule and asymmetric window placement.
+type, a compact marebar capsule and asymmetric window placement.
 [Yu Yu Hakusho](rice/yuyu/) is an optional desktop profile with a manga
 wallpaper, a pixel font, an analog clock and matching Foot and Fuzzel themes.
 
@@ -117,16 +121,16 @@ XKB_DEFAULT_LAYOUT=us XKB_DEFAULT_VARIANT= ./build/mare foot
 ```
 
 The optional command after `mare` runs once at startup. Press
-**Super+Shift+E** to exit. Build the bundled sweetbar with the
+**Super+Shift+E** to exit. Build the bundled marebar with the
 `wayland-client` and `wayland-cursor` development files.
 
 ```sh
-make -C vendor/sweetbar
-PATH="$PWD/vendor/sweetbar/build:$PATH" ./build/mare
+make -C vendor/marebar
+PATH="$PWD/vendor/marebar/build:$PATH" ./build/mare
 ```
 
-Maré looks for `sweetbar` on `PATH`. Set `SWEETBAR` to a different executable
-or use `SWEETBAR= ./build/mare` to start without a bar. Custom bars can read
+Maré looks for `marebar` on `PATH`. Set `MAREBAR` to a different executable
+or use `MAREBAR= ./build/mare` to start without a bar. Custom bars can read
 the focused column from `MARE_COLUMNS` and send navigation signals to
 `MARE_PID`.
 
@@ -152,7 +156,7 @@ the focused column from `MARE_COLUMNS` and send navigation signals to
 | Super + F | Toggle fullscreen within the usable area |
 | Super + 1–9 or ↑ / ↓ | Switch to a numbered or adjacent workspace |
 | Add Shift to a workspace shortcut | Move the focused window and follow it |
-| Super + B | Toggle sweetbar and its reserved space |
+| Super + B | Toggle marebar and its reserved space |
 | Super + Q | Close the focused window |
 | Super + Shift + E | End the session |
 
@@ -176,7 +180,7 @@ make install PREFIX="$HOME/.local"
 
 Add `$HOME/.local/bin` to your session's `PATH`. This installs the `mare`
 executable and license notices. To use a login manager, configure it to
-run the installed executable. Use `make -C vendor/sweetbar install
+run the installed executable. Use `make -C vendor/marebar install
 PREFIX="$HOME/.local"` to install the bar. To remove Maré, run
 `make uninstall PREFIX="$HOME/.local"` with the same prefix.
 
@@ -215,7 +219,7 @@ PREFIX="$HOME/.local"` to install the bar. To remove Maré, run
   visible windows. This excludes frame presentation and client CPU time.
   Compare several runs on the same machine.
 - `make dist` builds `build/mare.tar.gz` with sources for both variants
-  for offline builds, plus the desktop profiles and sweetbar source. The
+  for offline builds, plus the desktop profiles and marebar source. The
   system build dependencies are still required.
 - `make clean` clears build output and downloaded sources.
 

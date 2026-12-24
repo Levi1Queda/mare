@@ -10,11 +10,11 @@ case ${1:-} in
     hotplug|focus-hotplug|batch-hotplug) export MARE_TEST_DUAL=1 MARE_TEST_HOTPLUG=1 ;;
     cold-bar) export MARE_TEST_NO_OUTPUTS=1 ;;
 esac
-export SWEETBAR=
+export MAREBAR=
 runtime=$(mktemp -d /tmp/mare.XXXXXXXX)
 export XDG_RUNTIME_DIR="$runtime"
 if [[ ${1:-} == hotplug || ${1:-} == cold-bar ]]; then
-    export SWEETBAR="${TEST_BAR:-build/test-bar}"
+    export MAREBAR="${TEST_BAR:-build/test-bar}"
     mkfifo "$runtime/queries" "$runtime/replies"
     exec 7<>"$runtime/queries" 8<>"$runtime/replies"
 fi

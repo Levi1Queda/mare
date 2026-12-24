@@ -1,4 +1,4 @@
-VERSION = 0.3.0-dev
+VERSION = 0.3.0-dev.1
 PREFIX = /usr/local
 CC = cc
 CFLAGS = -O2 -std=c11 -Wall -Wextra -Wpedantic
@@ -6,7 +6,7 @@ BINDIR = $(DESTDIR)$(PREFIX)/bin
 LICENSES = $(DESTDIR)$(PREFIX)/share/licenses/mare
 
 NEUSWC ?= fork
-SWC_fork = 162bf77322ae08f452e3f29c9faeed1ad446d7c7
+SWC_fork = be42f7a91b26758b483c803f9a66cc9639b661a2
 SWC_upstream = 0a80f1f8a1a0792c61eb74f42933ff09b95e7215
 UPSTREAM_PATCH = patches/neuswc-upstream-clients.patch
 ifeq ($(NEUSWC),fork)
@@ -41,10 +41,10 @@ SRC = src/main.c src/compat.c src/layout.c src/clients.c src/workspaces.c src/dm
 HEADERS = src/mare.h src/compat.h config/input.h config/layout.h
 SOURCES = $(SRC) build/ext-workspace.c
 COMMON = $(SOURCES) $(HEADERS) Makefile build/ext-workspace-server.h build/dmabuf-server.h
-BAR_DIST = vendor/sweetbar/.gitignore vendor/sweetbar/Makefile vendor/sweetbar/LICENSE \
-           vendor/sweetbar/config.def.h vendor/sweetbar/src vendor/sweetbar/protocol
+BAR_DIST = vendor/marebar/.gitignore vendor/marebar/Makefile vendor/marebar/LICENSE \
+           vendor/marebar/config.def.h vendor/marebar/src vendor/marebar/protocol
 DIST = .gitattributes .gitignore Makefile README.md ROADMAP.md LICENSE patches/neuswc-hotplug.patch $(CLIP_PATCH) $(UPSTREAM_PATCH) $(WLD_PATCH) $(SRC) src/seat.c $(HEADERS) \
-       assets/icon.png assets/desktop.png tests/headless.c tests/bar.c tests/drm.c tests/layer.c tests/panel.c \
+       assets/icon.png assets/icon.svg assets/scrolling.gif tests/headless.c tests/bar.c tests/drm.c tests/layer.c tests/panel.c \
        tests/popup.c tests/seat.c tests/dmabuf.c tests/features.sh tests/upstream.supp \
        rice/ondas rice/yuyu $(BAR_DIST)
 

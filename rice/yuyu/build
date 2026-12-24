@@ -3,16 +3,16 @@ set -eu
 cd "$(dirname "$0")"
 rice=$PWD
 wm=$(realpath ../..)
-bar=${SWEETBAR_SRC:-$wm/vendor/sweetbar}
+bar=${MAREBAR_SRC:-$wm/vendor/marebar}
 out=$wm/build/yuyu
 if [ ! -f "$bar/Makefile" ]; then
-	echo "Set SWEETBAR_SRC to the absolute path of your sweetbar checkout." >&2
+	echo "Set MAREBAR_SRC to the absolute path of your marebar checkout." >&2
 	exit 1
 fi
 mkdir -p "$out"
 make -C "$wm" -f Makefile -f "$rice/profile.mk" rice="$rice" out="$out" "$out/mare"
-make -C "$bar" -f Makefile -f "$rice/profile.mk" rice="$rice" out="$out" "$out/sweetbar"
+make -C "$bar" -f Makefile -f "$rice/profile.mk" rice="$rice" out="$out" "$out/marebar"
 cp -R bin fonts fonts.conf yuyu panel clock.py bashrc foot.ini fuzzel.ini yusuke.png "$out/"
 "$out/yuyu" -v
-"$out/sweetbar" -v
+"$out/marebar" -v
 "$out/yuyu" --check
