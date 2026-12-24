@@ -1,0 +1,2943 @@
+diff --git a/libswc/compositor.c b/libswc/compositor.c
+index a8a686a..16e8587 100644
+--- a/libswc/compositor.c
++++ b/libswc/compositor.c
+@@ -38,6 +38,9 @@
+ #include "internal.h"
+ #include "launch.h"
+ #include "output.h"
++#ifdef ENABLE_DRM
++#include "plane.h"
++#endif
+ #include "pointer.h"
+ #include "region.h"
+ #include "screen.h"
+@@ -95,6 +98,7 @@ struct target {
+ 	struct view *view;
+ 	struct view_handler view_handler;
+ 	uint32_t mask;
++	struct screen *screen;
+ 
+ 	struct wl_listener screen_destroy_listener;
+ };
+@@ -153,6 +157,10 @@ handle_screen_destroy(struct wl_listener *listener, void *data)
+ 	struct target *target =
+ 	    wl_container_of(listener, target, screen_destroy_listener);
+ 
++	wl_list_remove(&target->view_handler.link);
++	wl_list_remove(&target->screen_destroy_listener.link);
++	compositor.pending_flips &= ~target->mask;
++	compositor.scheduled_updates &= ~target->mask;
+ 	wld_destroy_surface(target->surface);
+ 	free(target);
+ }
+@@ -186,6 +194,10 @@ handle_screen_frame(struct view_handler *handler, uint32_t time)
+ 	if (target->current_buffer) {
+ 		wld_surface_release(target->surface, target->current_buffer);
+ 	}
++#ifdef ENABLE_DRM
++	else if (target->screen->planes.cursor)
++		view_update(&target->screen->planes.cursor->view);
++#endif
+ 
+ 	target->current_buffer = target->next_buffer;
+ 
+@@ -205,50 +217,116 @@ static const struct view_handler_impl screen_view_handler = {
+ static int
+ target_swap_buffers(struct target *target)
+ {
+-	target->next_buffer = wld_surface_take(target->surface);
+-	return view_attach(target->view, target->next_buffer);
+-}
+-
+-static struct target *
+-target_new(struct screen *screen)
+-{
+-	struct target *target;
+-	struct swc_rectangle *geom = &screen->base.geometry;
++#ifdef ENABLE_DRM
++	bool modeset = target->screen->planes.primary.need_modeset;
++#endif
++	struct wld_buffer *buffer = wld_surface_take(target->surface);
++	if (!buffer)
++		return -ENOMEM;
++	int ret = view_attach(target->view, buffer);
+ 
+-	if (!(target = malloc(sizeof(*target)))) {
+-		goto error0;
++	if (ret < 0) {
++		wld_surface_release(target->surface, buffer);
++		return ret;
+ 	}
++#ifdef ENABLE_DRM
++	/* A successful modeset supersedes the old in-flight scanout. Until
++	 * then the kernel can still be using either of the old buffers. */
++	if (modeset && target->next_buffer && target->next_buffer != target->current_buffer)
++		wld_surface_release(target->surface, target->next_buffer);
++#endif
++	target->next_buffer = buffer;
++	return 0;
++}
+ 
+-	target->surface =
+-	    wld_create_surface(swc.backend->context, geom->width, geom->height,
+-	                       WLD_FORMAT_XRGB8888,
++static struct wld_surface *
++create_target_surface(uint32_t width, uint32_t height)
++{
++	return wld_create_surface(swc.backend->context, width, height, WLD_FORMAT_XRGB8888,
+ #ifdef ENABLE_DRM
+-	                       WLD_DRM_FLAG_SCANOUT
++	                          WLD_DRM_FLAG_SCANOUT
+ #else
+-	                       WLD_FLAG_MAP
++	                          WLD_FLAG_MAP
+ #endif
+-	    );
++	);
++}
+ 
++static struct target *
++target_new(struct screen *screen)
++{
++	struct target *target = calloc(1, sizeof(*target));
++	struct swc_rectangle *geom = &screen->base.geometry;
++	if (!target)
++		return NULL;
++
++	target->surface = create_target_surface(geom->width, geom->height);
+ 	if (!target->surface) {
+-		goto error1;
++		free(target);
++		return NULL;
+ 	}
+ 
+ 	target->view = &screen->planes.primary.view;
+ 	target->view_handler.impl = &screen_view_handler;
+ 	wl_list_insert(&target->view->handlers, &target->view_handler.link);
+-	target->current_buffer = NULL;
+ 	target->mask = screen_mask(screen);
++	target->screen = screen;
+ 
+ 	target->screen_destroy_listener.notify = &handle_screen_destroy;
+ 	wl_signal_add(&screen->destroy_signal, &target->screen_destroy_listener);
+ 
+ 	return target;
++}
+ 
+-error1:
+-	free(target);
+-error0:
+-	return NULL;
++/* Reserve a cleared scanout buffer before publishing the new geometry.
++ * Keep the old target intact until all affected CRTCs have accepted it. */
++bool
++compositor_prepare_scanout(uint32_t width, uint32_t height,
++                           struct wld_surface **surface, struct wld_buffer **buffer)
++{
++	if (!compositor.initialized)
++		return false;
++	*surface = create_target_surface(width, height);
++	if (!*surface || !wld_set_target_surface(swc.backend->renderer, *surface))
++		return false;
++	wld_fill_rectangle(swc.backend->renderer, DEFAULT_BG, 0, 0, width, height);
++	wld_flush(swc.backend->renderer);
++	*buffer = wld_surface_take(*surface);
++	return *buffer != NULL;
++}
++
++void
++compositor_commit_scanout(struct screen *screen, struct wld_surface *surface,
++                          struct wld_buffer *buffer)
++{
++	struct target *target = target_get(screen);
++	if (!target)
++		return;
++
++	compositor.pending_flips &= ~target->mask;
++	if (target->view->buffer)
++		wld_buffer_unreference(target->view->buffer);
++	wld_destroy_surface(target->surface);
++	target->surface = surface;
++	target->current_buffer = target->next_buffer = buffer;
++	target->view->buffer = buffer;
++	wld_buffer_reference(buffer);
++}
++
++#ifdef ENABLE_DRM
++/* A rollback re-submits the last attached buffer synchronously. Its old
++ * flip event may arrive late or never arrive at all. */
++void
++compositor_resume_screen(struct screen *screen)
++{
++	struct target *target = target_get(screen);
++	if (!target)
++		return;
++	compositor.pending_flips &= ~target->mask;
++	if (target->current_buffer && target->current_buffer != target->next_buffer)
++		wld_surface_release(target->surface, target->current_buffer);
++	target->current_buffer = target->next_buffer;
+ }
++#endif
+ 
+ /* Rendering {{{ */
+ 
+@@ -676,11 +754,6 @@ update_extents(struct compositor_view *view)
+ static void
+ schedule_updates(uint32_t screens)
+ {
+-	if (compositor.scheduled_updates == 0 && !compositor.update_idle) {
+-		compositor.update_idle =
+-		    wl_event_loop_add_idle(swc.event_loop, &perform_update, &compositor);
+-	}
+-
+ 	if (screens == -1) {
+ 		struct screen *screen;
+ 
+@@ -704,6 +777,12 @@ schedule_updates(uint32_t screens)
+ 	}
+ 
+ 	compositor.scheduled_updates |= screens;
++
++	/* A queued repaint may be waiting for a flip on another output.
++	 * Schedule any ready outputs now. A blocked one resumes on its flip. */
++	if (!compositor.update_idle && (compositor.scheduled_updates & ~compositor.pending_flips))
++		compositor.update_idle =
++		    wl_event_loop_add_idle(swc.event_loop, &perform_update, &compositor);
+ }
+ 
+ void
+@@ -1786,6 +1865,13 @@ update_screen(struct screen *screen)
+ 	                               geom->y, geom->width, geom->height);
+ 	pixman_region32_translate(&damage, -geom->x, -geom->y);
+ 	total_damage = wld_surface_damage(target->surface, &damage);
++	if (!total_damage) {
++		pixman_region32_fini(&damage);
++#ifdef ENABLE_DRM
++		drm_retry_scan();
++#endif
++		return;
++	}
+ 
+ 	/* Don't repaint the screen if it is waiting for a page flip. */
+ 	if (compositor.pending_flips & screen_mask(screen)) {
+@@ -1832,6 +1918,11 @@ update_screen(struct screen *screen)
+ 	case 0:
+ 		compositor.pending_flips |= screen_mask(screen);
+ 		break;
++#ifdef ENABLE_DRM
++	default:
++		drm_retry_scan();
++		break;
++#endif
+ 	}
+ }
+ 
+@@ -1933,10 +2024,17 @@ handle_swc_event(struct wl_listener *listener, void *data)
+ 
+ 	switch (event->type) {
+ 	case SWC_EVENT_ACTIVATED:
++#ifdef ENABLE_DRM
++		compositor_damage_all();
++#else
+ 		schedule_updates(-1);
++#endif
+ 		break;
+ 	case SWC_EVENT_DEACTIVATED:
+ 		compositor.scheduled_updates = 0;
++#ifdef ENABLE_DRM
++		compositor.pending_flips = 0;
++#endif
+ 		break;
+ 	}
+ }
+@@ -1987,6 +2085,56 @@ bind_compositor(struct wl_client *client, void *data, uint32_t version,
+ 	wl_resource_set_implementation(resource, &compositor_impl, NULL, NULL);
+ }
+ 
++bool
++compositor_add_screen(struct screen *screen)
++{
++	return !compositor.initialized || target_new(screen);
++}
++
++void
++compositor_remove_screen(struct screen *screen)
++{
++	struct compositor_view *view;
++
++	if (!compositor.initialized)
++		return;
++
++	wl_list_for_each(view, &compositor.views, link)
++		view_set_screens(&view->base, view->base.screens & ~screen_mask(screen));
++}
++
++void
++compositor_update_screens(void)
++{
++	struct compositor_view *view;
++
++	if (!compositor.initialized)
++		return;
++
++	wl_list_for_each(view, &compositor.views, link)
++		if (view->visible)
++			view_update_screens(&view->base);
++
++	compositor_damage_all();
++}
++
++void
++compositor_output_bound(struct screen *screen, struct wl_resource *resource)
++{
++	struct compositor_view *view;
++
++	if (!compositor.initialized)
++		return;
++
++	wl_list_for_each(view, &compositor.views, link) {
++		struct surface *surface = view->surface;
++		if (surface && (view->base.screens & screen_mask(screen)) &&
++		    wl_resource_get_client(surface->resource) ==
++		        wl_resource_get_client(resource))
++			wl_surface_send_enter(surface->resource, resource);
++	}
++}
++
+ bool
+ compositor_initialize(void)
+ {
+@@ -2015,7 +2163,13 @@ compositor_initialize(void)
+ 	compositor.swc_listener.notify = &handle_swc_event;
+ 	wl_signal_add(&swc.event_signal, &compositor.swc_listener);
+ 
+-	wl_list_for_each(screen, &swc.screens, link) target_new(screen);
++	wl_list_for_each(screen, &swc.screens, link) {
++		if (!target_new(screen)) {
++			wl_list_remove(&compositor.swc_listener.link);
++			compositor_finalize();
++			return false;
++		}
++	}
+ 	if (swc.active) {
+ 		schedule_updates(-1);
+ 	}
+diff --git a/libswc/compositor.h b/libswc/compositor.h
+index 678c362..21c7e7d 100644
+--- a/libswc/compositor.h
++++ b/libswc/compositor.h
+@@ -31,7 +31,19 @@
+ #include <wayland-server.h>
+ 
+ struct screen;
++struct wld_surface;
+ struct wld_buffer;
++bool compositor_prepare_scanout(uint32_t width, uint32_t height,
++                                struct wld_surface **surface, struct wld_buffer **buffer);
++void compositor_commit_scanout(struct screen *screen, struct wld_surface *surface,
++                               struct wld_buffer *buffer);
++#ifdef ENABLE_DRM
++void compositor_resume_screen(struct screen *screen);
++#endif
++bool compositor_add_screen(struct screen *screen);
++void compositor_remove_screen(struct screen *screen);
++void compositor_update_screens(void);
++void compositor_output_bound(struct screen *screen, struct wl_resource *resource);
+ struct wld_font;
+ 
+ struct decor_part_buffer {
+diff --git a/libswc/drm.c b/libswc/drm.c
+index 8eb5514..1497b8c 100644
+--- a/libswc/drm.c
++++ b/libswc/drm.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "drm.h"
++#include "compositor.h"
+ #include "dmabuf.h"
+ #include "event.h"
+ #include "internal.h"
+@@ -47,15 +48,138 @@
+ #include <wld/drm.h>
+ #include <wld/wld.h>
+ #include <xf86drm.h>
++#ifdef ENABLE_LIBUDEV
++#include <libudev.h>
++#endif
+ 
+ struct swc_drm swc_drm;
+ 
++struct saved_crtc {
++	struct wl_list link;
++	drmModeCrtc *state;
++	struct wl_array connectors;
++	bool used;
++};
++
++static struct wl_list saved_crtcs = { &saved_crtcs, &saved_crtcs };
++
++static struct saved_crtc *
++find_saved_crtc(uint32_t id)
++{
++	struct saved_crtc *saved;
++	wl_list_for_each(saved, &saved_crtcs, link)
++		if (saved->state->crtc_id == id)
++			return saved;
++	return NULL;
++}
++
++bool
++drm_save_crtc(uint32_t id)
++{
++	if (find_saved_crtc(id))
++		return true;
++
++	drmModeRes *resources = NULL;
++	struct saved_crtc *saved = calloc(1, sizeof(*saved));
++	if (!saved)
++		return false;
++	wl_array_init(&saved->connectors);
++	saved->state = drmModeGetCrtc(swc.drm->fd, id);
++	if (!saved->state)
++		goto fail;
++
++	/* The original CRTC may have driven a different connector or a cloned pair. */
++	if (saved->state->mode_valid && saved->state->buffer_id) {
++		resources = drmModeGetResources(swc.drm->fd);
++		if (!resources)
++			goto fail;
++
++		for (int i = 0; i < resources->count_connectors; ++i) {
++			uint32_t connector_id = resources->connectors[i];
++			drmModeConnector *connector = drmModeGetConnectorCurrent(swc.drm->fd, connector_id);
++			if (!connector)
++				goto fail;
++			uint32_t encoder_id = connector->encoder_id;
++			drmModeFreeConnector(connector);
++			if (!encoder_id)
++				continue;
++			drmModeEncoder *encoder = drmModeGetEncoder(swc.drm->fd, encoder_id);
++			if (!encoder)
++				goto fail;
++			bool attached = encoder->crtc_id == id;
++			drmModeFreeEncoder(encoder);
++			if (attached) {
++				uint32_t *slot = wl_array_add(&saved->connectors, sizeof(*slot));
++				if (!slot)
++					goto fail;
++				*slot = connector_id;
++			}
++		}
++		drmModeFreeResources(resources);
++	}
++
++	wl_list_insert(saved_crtcs.prev, &saved->link);
++	return true;
++
++fail:
++	if (resources)
++		drmModeFreeResources(resources);
++	if (saved->state)
++		drmModeFreeCrtc(saved->state);
++	wl_array_release(&saved->connectors);
++	free(saved);
++	return false;
++}
++
++void
++drm_crtc_used(uint32_t id)
++{
++	struct saved_crtc *saved = find_saved_crtc(id);
++	if (saved)
++		saved->used = true;
++}
++
++void
++drm_restore_crtcs(void)
++{
++	struct saved_crtc *saved, *next;
++
++	/* Clear our assignments before restoring configurations that may swap connectors. */
++	if (swc.active) {
++		wl_list_for_each(saved, &saved_crtcs, link)
++			if (saved->used && drmModeSetCrtc(swc.drm->fd, saved->state->crtc_id,
++			                                0, 0, 0, NULL, 0, NULL) < 0)
++				WARNING("Could not clear CRTC %u: %s\n", saved->state->crtc_id, strerror(errno));
++	}
++
++	wl_list_for_each_safe(saved, next, &saved_crtcs, link) {
++		drmModeCrtc *crtc = saved->state;
++		if (swc.active && saved->used && saved->connectors.size &&
++		    drmModeSetCrtc(swc.drm->fd, crtc->crtc_id, crtc->buffer_id,
++		                   crtc->x, crtc->y, saved->connectors.data,
++		                   saved->connectors.size / sizeof(uint32_t), &crtc->mode) < 0)
++			WARNING("Could not restore CRTC %u: %s\n", crtc->crtc_id, strerror(errno));
++		wl_list_remove(&saved->link);
++		drmModeFreeCrtc(crtc);
++		wl_array_release(&saved->connectors);
++		free(saved);
++	}
++}
++
+ static struct {
+ 	char *path;
+ 
+ 	struct wl_global *global;
+ 	struct wl_global *dmabuf;
+ 	struct wl_event_source *event_source;
++	struct wl_event_source *rescan, *retry;
++	unsigned retries;
++	struct wl_listener activation;
++#ifdef ENABLE_LIBUDEV
++	struct udev *udev;
++	struct udev_monitor *monitor;
++	struct wl_event_source *hotplug;
++#endif
+ } drm;
+ 
+ static void
+@@ -189,31 +313,21 @@ find_primary_drm_device(char *path, size_t size)
+ 	return true;
+ }
+ 
+-static bool
+-find_available_crtc(drmModeRes *resources, drmModeConnector *connector,
+-                    uint32_t taken_crtcs, int *crtc_index)
++static uint32_t
++possible_crtcs(const drmModeConnector *connector)
+ {
+-	int i, j;
+-	uint32_t possible_crtcs;
+-	drmModeEncoder *encoder;
++	uint32_t mask = 0;
+ 
+-	for (i = 0; i < connector->count_encoders; ++i) {
+-		encoder = drmModeGetEncoder(swc.drm->fd, connector->encoders[i]);
++	for (int i = 0; i < connector->count_encoders; ++i) {
++		drmModeEncoder *encoder = drmModeGetEncoder(swc.drm->fd, connector->encoders[i]);
+ 		if (!encoder) {
++			drm_retry_scan();
+ 			continue;
+ 		}
+-		possible_crtcs = encoder->possible_crtcs;
++		mask |= encoder->possible_crtcs;
+ 		drmModeFreeEncoder(encoder);
+-
+-		for (j = 0; j < resources->count_crtcs && j < 32; ++j) {
+-			if ((possible_crtcs & (1u << j)) && !(taken_crtcs & (1u << j))) {
+-				*crtc_index = j;
+-				return true;
+-			}
+-		}
+ 	}
+-
+-	return false;
++	return mask;
+ }
+ 
+ static void
+@@ -226,9 +340,7 @@ static void
+ handle_page_flip(int fd, unsigned int sequence, unsigned int sec,
+                  unsigned int usec, unsigned int crtc_id, void *data)
+ {
+-	struct drm_handler *handler = data;
+-
+-	handler->page_flip(handler, sec * 1000 + usec / 1000);
++	primary_plane_page_flip((uintptr_t)data, sec * 1000 + usec / 1000);
+ }
+ 
+ static drmEventContext event_context = {
+@@ -237,6 +349,98 @@ static drmEventContext event_context = {
+     .page_flip_handler2 = handle_page_flip,
+ };
+ 
++/* Retry transient probe and KMS failures without spinning in an idle handler.
++ * A new hotplug or activation starts a fresh, bounded retry window. */
++static int retry_scan(void *data);
++
++void
++drm_retry_scan(void)
++{
++	if (!swc.active || drm.retry || !drm.retries)
++		return;
++	drm.retry = wl_event_loop_add_timer(swc.event_loop, retry_scan, NULL);
++	if (!drm.retry)
++		return;
++	if (wl_event_source_timer_update(drm.retry, 250) < 0) {
++		wl_event_source_remove(drm.retry);
++		drm.retry = NULL;
++		return;
++	}
++	--drm.retries;
++}
++
++static void
++rescan(void *data)
++{
++	drm.rescan = NULL;
++	if (swc.active && !drm_create_screens(&swc.screens)) {
++		WARNING("Could not refresh DRM outputs\n");
++		drm_retry_scan();
++	}
++}
++
++static int
++retry_scan(void *data)
++{
++	wl_event_source_remove(drm.retry);
++	drm.retry = NULL;
++	if (swc.active) {
++		rescan(NULL);
++		compositor_damage_all();
++	}
++	return 0;
++}
++
++/* Do not add or remove screen listeners inside the activation signal. */
++void
++drm_schedule_rescan(void)
++{
++	if (drm.retry) {
++		wl_event_source_remove(drm.retry);
++		drm.retry = NULL;
++	}
++	drm.retries = 4;
++	if (swc.active && !drm.rescan)
++		drm.rescan = wl_event_loop_add_idle(swc.event_loop, rescan, NULL);
++}
++
++static void
++handle_activation(struct wl_listener *listener, void *data)
++{
++	struct event *event = data;
++	if (event->type == SWC_EVENT_ACTIVATED)
++		drm_schedule_rescan();
++}
++
++#ifdef ENABLE_LIBUDEV
++static int
++handle_hotplug(int fd, uint32_t mask, void *data)
++{
++	struct udev_device *device;
++	while ((device = udev_monitor_receive_device(drm.monitor))) {
++		if (udev_device_get_property_value(device, "HOTPLUG"))
++			drm_schedule_rescan();
++		udev_device_unref(device);
++	}
++	return 0;
++}
++
++static void
++watch_connectors(void)
++{
++	drm.udev = udev_new();
++	if (drm.udev)
++		drm.monitor = udev_monitor_new_from_netlink(drm.udev, "udev");
++	if (drm.monitor &&
++	    udev_monitor_filter_add_match_subsystem_devtype(drm.monitor, "drm", NULL) >= 0 &&
++	    udev_monitor_enable_receiving(drm.monitor) >= 0)
++		drm.hotplug = wl_event_loop_add_fd(swc.event_loop, udev_monitor_get_fd(drm.monitor),
++		                                    WL_EVENT_READABLE, handle_hotplug, NULL);
++	if (!drm.hotplug)
++		WARNING("Could not monitor DRM hotplug events\n");
++}
++#endif
++
+ static int
+ handle_data(int fd, uint32_t mask, void *data)
+ {
+@@ -337,6 +541,12 @@ drm_initialize(void)
+ 		}
+ 	}
+ 
++	drm.retries = 4;
++	drm.activation.notify = handle_activation;
++	wl_signal_add(&swc.event_signal, &drm.activation);
++#ifdef ENABLE_LIBUDEV
++	watch_connectors();
++#endif
+ 	return true;
+ 
+ error4:
+@@ -356,6 +566,22 @@ error0:
+ void
+ drm_finalize(void)
+ {
++	drm_restore_crtcs();
++	wl_list_remove(&drm.activation.link);
++	if (drm.rescan)
++		wl_event_source_remove(drm.rescan);
++	if (drm.retry)
++		wl_event_source_remove(drm.retry);
++	drm.rescan = drm.retry = NULL;
++	drm.retries = 0;
++#ifdef ENABLE_LIBUDEV
++	if (drm.hotplug)
++		wl_event_source_remove(drm.hotplug);
++	if (drm.monitor)
++		udev_monitor_unref(drm.monitor);
++	if (drm.udev)
++		udev_unref(drm.udev);
++#endif
+ 	if (drm.dmabuf) {
+ 		wl_global_destroy(drm.dmabuf);
+ 		drm.dmabuf = NULL;
+@@ -372,91 +598,473 @@ drm_finalize(void)
+ 	launch_close_device(swc.drm->fd);
+ }
+ 
+-bool
+-drm_create_screens(struct wl_list *screens)
++static bool
++mode_timings_match(const drmModeModeInfo *a, const drmModeModeInfo *b)
+ {
+-	drmModePlaneRes *plane_ids;
+-	drmModeRes *resources;
+-	drmModeConnector *connector;
+-	struct plane *plane, *next, *cursor_plane;
+-	struct output *output;
+-	uint32_t i, taken_crtcs = 0;
+-	struct wl_list planes;
+-
+-	plane_ids = drmModeGetPlaneResources(swc.drm->fd);
+-	if (!plane_ids) {
+-		ERROR("Could not get DRM plane resources\n");
++	return a->clock == b->clock && a->flags == b->flags &&
++	       a->vrefresh == b->vrefresh && a->hdisplay == b->hdisplay &&
++	       a->vdisplay == b->vdisplay && a->hsync_start == b->hsync_start &&
++	       a->hsync_end == b->hsync_end && a->htotal == b->htotal &&
++	       a->hskew == b->hskew && a->vsync_start == b->vsync_start &&
++	       a->vsync_end == b->vsync_end && a->vtotal == b->vtotal &&
++	       a->vscan == b->vscan;
++}
++
++static bool
++output_modes_match(const struct output *output, const drmModeConnector *connector)
++{
++	const struct mode *modes = output->modes.data;
++
++	if (output->physical_width != connector->mmWidth ||
++	    output->physical_height != connector->mmHeight ||
++	    output->modes.size != connector->count_modes * sizeof(*modes))
+ 		return false;
++
++	for (int i = 0; i < connector->count_modes; ++i) {
++		const drmModeModeInfo *a = &modes[i].info, *b = &connector->modes[i];
++		if (a->type != b->type || !mode_timings_match(a, b))
++			return false;
+ 	}
+-	wl_list_init(&planes);
+-	for (i = 0; i < plane_ids->count_planes; ++i) {
+-		plane = plane_new(plane_ids->planes[i]);
+-		if (plane) {
+-			wl_list_insert(&planes, &plane->link);
+-		}
+-	}
+-	drmModeFreePlaneResources(plane_ids);
++	return true;
++}
++
++struct connector_scan {
++	drmModeConnector *connector;
++	struct screen *screen;
++	int crtc, cursor;
++	struct wl_array modes;
++	struct mode *preferred;
++	struct wld_surface *surface;
++	struct wld_buffer *buffer;
++	uint32_t fb;
++	bool reset, applied;
++};
++
++static bool
++connector_connected(const drmModeConnector *connector)
++{
++	return connector && connector->connection == DRM_MODE_CONNECTED && connector->count_modes > 0;
++}
++
++static int
++resource_index(const uint32_t *ids, int count, uint32_t id)
++{
++	for (int i = 0; i < count; ++i)
++		if (ids[i] == id)
++			return i;
++	return -1;
++}
+ 
+-	resources = drmModeGetResources(swc.drm->fd);
+-	if (!resources) {
+-		ERROR("Could not get DRM resources\n");
+-		goto cleanup;
++/* The residual network is source -> connector -> CRTC in -> CRTC out ->
++ * cursor plane -> sink. Splitting CRTCs gives every CRTC an independent
++ * capacity of one, even when several cursor planes can drive it. */
++static unsigned char *
++edge(unsigned char *network, size_t size, int from, int to)
++{
++	return network + (size_t)from * size + to;
++}
++
++static void
++link_nodes(unsigned char *network, int size, int from, int to)
++{
++	*edge(network, size, from, to) = 1;
++}
++
++static void
++take_edge(unsigned char *network, int size, int from, int to)
++{
++	*edge(network, size, from, to) = 0;
++	*edge(network, size, to, from) = 1;
++}
++
++static bool
++assign_connectors(drmModeRes *resources, struct connector_scan *outputs,
++                  struct plane **planes, int nplanes)
++{
++	int noutputs = resources->count_connectors;
++	int ncrtcs = resources->count_crtcs < 32 ? resources->count_crtcs : 32;
++	int crtc_in = 1 + noutputs, crtc_out = crtc_in + ncrtcs;
++	int cursor = crtc_out + ncrtcs, sink = cursor + nplanes, size = sink + 1;
++	unsigned char *network = calloc(size, size);
++	int *previous = calloc(size, sizeof(*previous));
++	int *queue = calloc(size, sizeof(*queue));
++	bool ok = false;
++	if (!network || !previous || !queue)
++		goto done;
++
++	for (int c = 0; c < ncrtcs; ++c)
++		link_nodes(network, size, crtc_in + c, crtc_out + c);
++
++	for (int p = 0; p < nplanes; ++p) {
++		link_nodes(network, size, cursor + p, sink);
++		for (int c = 0; c < ncrtcs; ++c)
++			if (planes[p]->possible_crtcs & (1u << c))
++				link_nodes(network, size, crtc_out + c, cursor + p);
+ 	}
+-	for (i = 0; i < resources->count_connectors;
+-	     ++i, drmModeFreeConnector(connector)) {
+-		connector = drmModeGetConnector(swc.drm->fd, resources->connectors[i]);
+ 
+-		if (connector && connector->connection == DRM_MODE_CONNECTED) {
+-			int crtc_index;
++	for (int i = 0; i < noutputs; ++i) {
++		struct connector_scan *output = &outputs[i];
++		if (!output->screen && !connector_connected(output->connector))
++			continue;
+ 
+-			if (!find_available_crtc(resources, connector, taken_crtcs,
+-			                         &crtc_index)) {
+-				WARNING("Could not find CRTC for connector %d\n", i);
++		int c = output->crtc;
++		uint32_t mask = output->connector ? possible_crtcs(output->connector) : 0;
++		/* Keep the assignment if an encoder or connector query failed. */
++		if (c >= 0)
++			mask |= 1u << c;
++		link_nodes(network, size, 0, 1 + i);
++		for (int candidate = 0; candidate < ncrtcs; ++candidate)
++			if (mask & (1u << candidate))
++				link_nodes(network, size, 1 + i, crtc_in + candidate);
++
++		if (c < 0 || !output->screen->planes.cursor)
++			continue;
++		for (int p = 0; p < nplanes; ++p) {
++			if (planes[p]->id != output->screen->planes.cursor->id ||
++			    !*edge(network, size, crtc_out + c, cursor + p))
+ 				continue;
++			take_edge(network, size, 0, 1 + i);
++			take_edge(network, size, 1 + i, crtc_in + c);
++			take_edge(network, size, crtc_in + c, crtc_out + c);
++			take_edge(network, size, crtc_out + c, cursor + p);
++			take_edge(network, size, cursor + p, sink);
++			if (!output->connector) {
++				/* Leave a connector with unknown state completely alone. */
++				*edge(network, size, crtc_in + c, 1 + i) = 0;
++				*edge(network, size, cursor + p, crtc_out + c) = 0;
++				output->cursor = p;
+ 			}
++			break;
++		}
++		if (!output->connector && output->cursor < 0)
++			goto done;
++	}
+ 
+-			cursor_plane = NULL;
+-			wl_list_for_each(plane, &planes, link)
+-			{
+-				if (plane->type == DRM_PLANE_TYPE_CURSOR &&
+-				    plane->possible_crtcs & 1u << crtc_index) {
+-					cursor_plane = plane;
+-					break;
++	/* Start with the existing assignments and move them only to make room.
++	 * Each augmenting path adds a complete connector/CRTC/plane assignment. */
++	for (;;) {
++		for (int i = 0; i < size; ++i)
++			previous[i] = -1;
++		previous[0] = 0;
++		queue[0] = 0;
++		int tail = 1;
++		for (int head = 0; head < tail && previous[sink] < 0; ++head) {
++			int from = queue[head];
++			for (int to = 1; to < size; ++to) {
++				if (previous[to] < 0 && *edge(network, size, from, to)) {
++					previous[to] = from;
++					queue[tail++] = to;
+ 				}
+ 			}
+-			if (!cursor_plane) {
+-				WARNING("Could not find cursor plane for CRTC %d\n",
+-				        crtc_index);
+-				continue;
++		}
++		if (previous[sink] < 0)
++			break;
++		for (int to = sink; to; to = previous[to])
++			take_edge(network, size, previous[to], to);
++	}
++
++	for (int i = 0; i < noutputs; ++i) {
++		struct connector_scan *output = &outputs[i];
++		if (output->cursor >= 0)
++			continue;
++
++		output->crtc = -1;
++		for (int c = 0; c < ncrtcs; ++c) {
++			if (*edge(network, size, crtc_in + c, 1 + i)) {
++				output->crtc = c;
++				for (int p = 0; p < nplanes; ++p)
++					if (*edge(network, size, cursor + p, crtc_out + c)) {
++						output->cursor = p;
++						break;
++					}
++				break;
+ 			}
++		}
++		if (output->screen && (output->crtc < 0 || output->cursor < 0))
++			goto done;
++	}
++	ok = true;
++
++done:
++	free(queue);
++	free(previous);
++	free(network);
++	return ok;
++}
++
++static void
++undo_modesets(drmModeRes *resources, struct connector_scan *outputs)
++{
++	for (int i = 0; i < resources->count_connectors; ++i) {
++		struct connector_scan *scan = &outputs[i];
++		if (!scan->applied)
++			continue;
++		uint32_t crtc = resources->crtcs[scan->crtc];
++		if (drmModeSetCrtc(swc.drm->fd, crtc, 0, 0, 0, NULL, 0, NULL) < 0)
++			WARNING("Could not undo modeset on CRTC %u: %s\n", crtc, strerror(errno));
++		scan->applied = false;
++	}
++}
++
++/* Legacy KMS changes one CRTC at a time. Keep the old buffers and screen
++ * objects alive until every new assignment succeeds. */
++static bool
++apply_modesets(struct wl_list *screens, drmModeRes *resources, struct connector_scan *outputs)
++{
++	struct screen *screen, *stopped[32];
++	int count = 0;
++
++	wl_list_for_each(screen, screens, link) {
++		struct primary_plane *plane = &screen->planes.primary;
++		int i = resource_index(resources->connectors, resources->count_connectors, plane->connector);
++		if (i >= 0 && outputs[i].screen && !outputs[i].reset)
++			continue;
++		bool configured = plane->configured;
++		if (!primary_plane_stop(plane))
++			goto rollback;
++		if (configured)
++			stopped[count++] = screen;
++	}
++
++	if (!swc.active || !swc.seat)
++		return true;
++
++	for (int i = 0; i < resources->count_connectors; ++i) {
++		struct connector_scan *scan = &outputs[i];
++		if (!scan->reset)
++			continue;
++		uint32_t crtc = resources->crtcs[scan->crtc];
++		struct mode *mode = scan->preferred ? scan->preferred : &scan->screen->planes.primary.mode;
++		if (drmModeSetCrtc(swc.drm->fd, crtc, scan->fb, 0, 0,
++		                   &resources->connectors[i], 1, &mode->info) < 0) {
++			WARNING("Could not configure CRTC %u: %s\n", crtc, strerror(errno));
++			goto rollback;
++		}
++		drm_crtc_used(crtc);
++		scan->applied = true;
++	}
++	return true;
+ 
+-			if (!(output = output_new(connector))) {
++rollback:
++	undo_modesets(resources, outputs);
++	while (count) {
++		screen = stopped[--count];
++		struct primary_plane *plane = &screen->planes.primary;
++		uint32_t fb = drm_get_framebuffer(plane->view.buffer);
++		if (drmModeSetCrtc(swc.drm->fd, plane->crtc, fb, 0, 0,
++		                   &plane->connector, 1, &plane->mode.info) == 0) {
++			plane->configured = true;
++			plane->need_modeset = false;
++		} else {
++			WARNING("Could not resume CRTC %u: %s\n", plane->crtc, strerror(errno));
++		}
++		compositor_resume_screen(screen);
++	}
++	compositor_damage_all();
++	return false;
++}
++
++bool
++drm_create_screens(struct wl_list *screens)
++{
++	drmModeRes *resources = drmModeGetResources(swc.drm->fd);
++	if (!resources)
++		return false;
++
++	struct screen *screen, *next;
++	struct plane **planes = NULL;
++	int nplanes = 0;
++	bool needs_assignment = false, ok = false;
++	struct connector_scan *outputs = NULL;
++	if (resources->count_connectors) {
++		outputs = calloc(resources->count_connectors, sizeof(*outputs));
++		if (!outputs)
++			goto done;
++	}
++
++	for (int i = 0; i < resources->count_connectors; ++i) {
++		struct connector_scan *output = &outputs[i];
++		output->connector = drmModeGetConnector(swc.drm->fd, resources->connectors[i]);
++		/* Only an explicit disconnect (or a vanished connector ID) removes
++		 * a screen. EDID and link training may still be in progress. */
++		if (!connector_connected(output->connector) &&
++		    (!output->connector || output->connector->connection != DRM_MODE_DISCONNECTED)) {
++			if (output->connector)
++				drmModeFreeConnector(output->connector);
++			output->connector = NULL;
++			drm_retry_scan();
++		}
++		output->crtc = output->cursor = -1;
++		wl_array_init(&output->modes);
++	}
++
++	wl_list_for_each(screen, screens, link) {
++		struct output *output = wl_container_of(screen->outputs.next, output, link);
++		int i = resource_index(resources->connectors, resources->count_connectors, output->connector);
++		if (i < 0)
++			continue;
++
++		struct connector_scan *scan = &outputs[i];
++		/* A failed query is not evidence of a disconnect. */
++		if (!scan->connector || connector_connected(scan->connector)) {
++			scan->screen = screen;
++			int count = resources->count_crtcs < 32 ? resources->count_crtcs : 32;
++			scan->crtc = resource_index(resources->crtcs, count, screen->crtc);
++			needs_assignment |= scan->crtc < 0;
++		}
++	}
++
++	for (int i = 0; i < resources->count_connectors; ++i)
++		needs_assignment |= !outputs[i].screen && connector_connected(outputs[i].connector);
++
++	if (needs_assignment) {
++		drmModePlaneRes *ids = drmModeGetPlaneResources(swc.drm->fd);
++		if (!ids)
++			goto done;
++		planes = calloc(ids->count_planes, sizeof(*planes));
++		if (!planes && ids->count_planes) {
++			drmModeFreePlaneResources(ids);
++			goto done;
++		}
++		for (uint32_t p = 0; p < ids->count_planes; ++p) {
++			struct plane *plane = plane_new(ids->planes[p]);
++			if (!plane)
++				drm_retry_scan();
++			else if (plane->type == DRM_PLANE_TYPE_CURSOR)
++				planes[nplanes++] = plane;
++			else
++				plane_destroy(plane);
++		}
++		drmModeFreePlaneResources(ids);
++		if (!assign_connectors(resources, outputs, planes, nplanes))
++			goto done;
++	}
++
++	/* Reserve all buffers and snapshot the original routing before changing
++	 * any CRTC, including those about to be reused by another connector. */
++	for (int i = 0; i < resources->count_connectors; ++i) {
++		struct connector_scan *scan = &outputs[i];
++		if (scan->crtc < 0)
++			continue;
++
++		screen = scan->screen;
++		struct output *output = screen ? wl_container_of(screen->outputs.next, output, link) : NULL;
++		if (scan->connector && (!output || !output_modes_match(output, scan->connector))) {
++			scan->preferred = output_read_modes(scan->connector, &scan->modes);
++			if (!scan->preferred)
++				goto done;
++		}
++
++		uint32_t crtc = resources->crtcs[scan->crtc];
++		const struct mode *mode = scan->preferred ? scan->preferred : &screen->planes.primary.mode;
++		scan->reset = !screen || screen->crtc != crtc ||
++		              (scan->cursor >= 0 && screen->planes.cursor->id != planes[scan->cursor]->id) ||
++		              !mode_timings_match(&screen->planes.primary.mode.info, &mode->info);
++		if (!scan->reset)
++			continue;
++		if (!drm_save_crtc(crtc))
++			goto done;
++		if (swc.active && swc.seat) {
++			if (!compositor_prepare_scanout(mode->width, mode->height, &scan->surface, &scan->buffer))
++				goto done;
++			scan->fb = drm_get_framebuffer(scan->buffer);
++			if (!scan->fb)
++				goto done;
++		}
++	}
++
++	if (!apply_modesets(screens, resources, outputs))
++		goto done;
++
++	screens_begin_update();
++	/* Each removal callback needs to see which outputs will survive this scan. */
++	wl_list_for_each(screen, screens, link) {
++		int i = resource_index(resources->connectors, resources->count_connectors,
++		                       screen->planes.primary.connector);
++		screen->removing = i < 0 || !outputs[i].screen;
++	}
++	wl_list_for_each_safe(screen, next, screens, link) {
++		if (screen->removing)
++			screen_destroy(screen);
++	}
++
++	ok = true;
++	for (int i = 0; i < resources->count_connectors; ++i) {
++		struct connector_scan *scan = &outputs[i];
++		if (scan->crtc < 0) {
++			if (connector_connected(scan->connector))
++				WARNING("Could not assign a CRTC and cursor plane to connector %u\n",
++				        scan->connector->connector_id);
++			continue;
++		}
++
++		uint32_t crtc = resources->crtcs[scan->crtc];
++		screen = scan->screen;
++		struct plane *cursor = scan->cursor >= 0 ? planes[scan->cursor] : NULL;
++		if (!screen) {
++			struct output *output = output_new(scan->connector, &scan->modes, scan->preferred);
++			if (output)
++				screen = screen_new(crtc, output, cursor);
++			if (!screen) {
++				if (output)
++					output_destroy(output);
++				ok = false;
+ 				continue;
+ 			}
+ 
+-			output->screen =
+-			    screen_new(resources->crtcs[crtc_index], output, cursor_plane);
+-			if (!output->screen) {
+-				output_destroy(output);
++			planes[scan->cursor] = NULL;
++			if (!screen_register(screen)) {
++				screen_destroy(screen);
++				ok = false;
+ 				continue;
+ 			}
+-			wl_list_remove(&cursor_plane->link);
+-			output->screen->id = crtc_index;
+-			taken_crtcs |= 1u << crtc_index;
++		} else {
++			struct output *output = wl_container_of(screen->outputs.next, output, link);
++			if (scan->preferred)
++				output_set_modes(output, scan->connector, &scan->modes, scan->preferred);
++			if (scan->reset) {
++				if (cursor && screen->planes.cursor->id != cursor->id) {
++					plane_destroy(screen->planes.cursor);
++					screen->planes.cursor = cursor;
++					cursor->screen = screen;
++					planes[scan->cursor] = NULL;
++				}
++				screen->crtc = crtc;
++				primary_plane_set_mode(&screen->planes.primary, crtc, output->preferred_mode);
++			}
++			if (scan->reset || scan->preferred)
++				screen_output_changed(screen);
++		}
+ 
+-			wl_list_insert(screens, &output->screen->link);
++		if (scan->applied) {
++			compositor_commit_scanout(screen, scan->surface, scan->buffer);
++			scan->surface = NULL;
++			scan->applied = false;
++			screen->planes.primary.configured = true;
++			screen->planes.primary.need_modeset = false;
+ 		}
+ 	}
+-cleanup:
+-	/* Only planes attached to a screen survive device enumeration. */
+-	wl_list_for_each_safe(plane, next, &planes, link) {
+-		wl_list_remove(&plane->link);
+-		plane_destroy(plane);
++	if (!ok)
++		undo_modesets(resources, outputs);
++	screens_end_update();
++
++done:
++	for (int i = 0; i < nplanes; ++i)
++		if (planes[i])
++			plane_destroy(planes[i]);
++	free(planes);
++	if (outputs) {
++		for (int i = 0; i < resources->count_connectors; ++i) {
++			if (outputs[i].connector)
++				drmModeFreeConnector(outputs[i].connector);
++			if (outputs[i].surface)
++				wld_destroy_surface(outputs[i].surface);
++			wl_array_release(&outputs[i].modes);
++		}
++		free(outputs);
+ 	}
+-	if (!resources)
+-		return false;
+ 	drmModeFreeResources(resources);
+-	return true;
++	return ok;
+ }
+ 
+ enum { WLD_USER_OBJECT_FRAMEBUFFER = WLD_USER_ID };
+diff --git a/libswc/drm.h b/libswc/drm.h
+index 63daabb..eba4999 100644
+--- a/libswc/drm.h
++++ b/libswc/drm.h
+@@ -9,10 +9,6 @@
+ struct wl_list;
+ struct wld_buffer;
+ 
+-struct drm_handler {
+-	void (*page_flip)(struct drm_handler *handler, uint32_t time);
+-};
+-
+ struct swc_drm {
+ 	struct swc_backend backend;
+ 	int fd;
+@@ -25,6 +21,11 @@ bool
+ drm_initialize(void);
+ void
+ drm_finalize(void);
++bool drm_save_crtc(uint32_t id);
++void drm_crtc_used(uint32_t id);
++void drm_restore_crtcs(void);
++void drm_schedule_rescan(void);
++void drm_retry_scan(void);
+ 
+ bool
+ drm_create_screens(struct wl_list *screens);
+diff --git a/libswc/fb.c b/libswc/fb.c
+index d3c332c..e780861 100644
+--- a/libswc/fb.c
++++ b/libswc/fb.c
+@@ -86,9 +86,11 @@ fb_create_screens(struct wl_list *screens)
+ 		output_destroy(output);
+ 		return false;
+ 	}
+-	screen->id = 0;
+-	output->screen = screen;
+-	wl_list_insert(screens, &screen->link);
++	(void)screens;
++	if (!screen_register(screen)) {
++		screen_destroy(screen);
++		return false;
++	}
+ 	return true;
+ }
+ 
+diff --git a/libswc/layer_shell.c b/libswc/layer_shell.c
+index 18a8028..397ed51 100644
+--- a/libswc/layer_shell.c
++++ b/libswc/layer_shell.c
+@@ -23,6 +23,9 @@ struct layer_surface {
+ 	struct compositor_view *view;
+ 	struct view_handler view_handler;
+ 	struct screen *screen;
++	bool automatic;
++	struct wl_listener screen_destroy_listener, geometry_listener;
++	struct wl_list waiting_link;
+ 	struct screen_modifier modifier;
+ 	struct layer_surface_state {
+ 		uint32_t layer;
+@@ -36,8 +39,8 @@ struct layer_surface {
+ 		uint32_t desired_width, desired_height;
+ 	} current, pending;
+ 	uint32_t configure_serial;
+-	bool configured;
+-	bool mapped;
++	bool committed, configured;
++	bool mapped, restore_focus;
+ };
+ 
+ static bool
+@@ -180,13 +183,21 @@ restack_layer(struct layer_surface *surface)
+ 	compositor_view_set_stack_layer(surface->view, stack_layer, true);
+ }
+ 
++static struct wl_list waiting_surfaces = {
++	&waiting_surfaces, &waiting_surfaces,
++};
++
+ static void
+ update_position(struct layer_surface *surface)
+ {
+-	struct swc_rectangle *screen = &surface->screen->base.geometry;
++	const struct swc_rectangle *screen;
+ 	struct swc_rectangle *view = &surface->view->base.geometry;
+ 	int32_t x, y;
+ 
++	if (!surface->screen)
++		return;
++	screen = &surface->screen->base.geometry;
++
+ 	if ((surface->current.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT) &&
+ 	    !(surface->current.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT)) {
+ 		x = screen->x + surface->current.margin.left;
+@@ -372,7 +383,7 @@ static void
+ handle_attach(struct view_handler *handler)
+ {
+ 	struct layer_surface *surface = wl_container_of(handler, surface, view_handler);
+-	bool mapped = surface->view->base.buffer != NULL;
++	bool mapped = surface->screen && surface->view->base.buffer;
+ 
+ 	if (mapped) {
+ 		update_position(surface);
+@@ -418,6 +429,7 @@ handle_surface_commit(struct wl_listener *listener, void *data)
+ 	bool state_changed = !state_equal(&surface->current, &surface->pending);
+ 
+ 	(void)data;
++	surface->committed = true;
+ 
+ 	if (state_changed) {
+ 		surface->current = surface->pending;
+@@ -427,7 +439,7 @@ handle_surface_commit(struct wl_listener *listener, void *data)
+ 
+ 	/* Make sure that the initial commit and also any later state change gets a fresh
+ 	 * configure  */
+-	if (!surface->configured || state_changed) {
++	if (surface->screen && (!surface->configured || state_changed)) {
+ 		send_configure(surface);
+ 		surface->configured = true;
+ 	}
+@@ -476,16 +488,112 @@ modify(struct screen_modifier *modifier, const struct swc_rectangle *geom,
+ 	pixman_region32_reset(usable, &box);
+ }
+ 
++static void
++handle_screen_geometry(struct wl_listener *listener, void *data)
++{
++	struct layer_surface *surface =
++	    wl_container_of(listener, surface, geometry_listener);
++
++	update_position(surface);
++	if (*(bool *)data && surface->configured)
++		send_configure(surface);
++}
++
++static void
++assign_screen(struct layer_surface *surface, struct screen *screen)
++{
++	surface->screen = screen;
++	surface->view->base.screen_limit = screen_mask(screen);
++	wl_list_insert(&screen->modifiers, &surface->modifier.link);
++	wl_signal_add(&screen->destroy_signal, &surface->screen_destroy_listener);
++	wl_signal_add(&screen->geometry_signal, &surface->geometry_listener);
++}
++
++static void
++resume_on_screen(struct layer_surface *surface, struct screen *screen)
++{
++	assign_screen(surface, screen);
++	update_position(surface);
++	if (surface->view->base.buffer) {
++		compositor_view_show(surface->view);
++		surface->mapped = true;
++		if (surface->restore_focus && swc.seat &&
++		    surface->current.keyboard_interactivity !=
++		        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE)
++			keyboard_set_focus(swc.seat->keyboard, surface->view);
++	}
++	surface->restore_focus = false;
++	if (surface->committed) {
++		send_configure(surface);
++		surface->configured = true;
++	}
++	update_usable_geometry(surface);
++}
++
++static void
++handle_screen_destroy(struct wl_listener *listener, void *data)
++{
++	struct layer_surface *surface =
++	    wl_container_of(listener, surface, screen_destroy_listener);
++	struct screen *replacement = data;
++
++	wl_list_remove(&surface->modifier.link);
++	wl_list_init(&surface->modifier.link);
++	wl_list_remove(&listener->link);
++	wl_list_init(&listener->link);
++	wl_list_remove(&surface->geometry_listener.link);
++	wl_list_init(&surface->geometry_listener.link);
++	surface->screen = NULL;
++	surface->configure_serial = 0;
++
++	if (surface->automatic && replacement) {
++		/* Re-show the tree with the replacement output's clipping boundary. */
++		compositor_view_hide(surface->view);
++		resume_on_screen(surface, replacement);
++		return;
++	}
++
++	if (surface->mapped) {
++		compositor_view_hide(surface->view);
++		surface->mapped = false;
++	}
++	if (swc.seat && swc.seat->keyboard->focus.view == surface->view) {
++		surface->restore_focus = surface->automatic;
++		keyboard_set_focus(swc.seat->keyboard, NULL);
++		if (swc.extensions->restore_focus)
++			swc.extensions->restore_focus();
++	}
++	if (surface->automatic)
++		wl_list_insert(&waiting_surfaces, &surface->waiting_link);
++	else
++		zwlr_layer_surface_v1_send_closed(surface->resource);
++}
++
++void
++layer_shell_screen_added(struct screen *screen)
++{
++	struct layer_surface *surface, *tmp;
++
++	wl_list_for_each_safe(surface, tmp, &waiting_surfaces, waiting_link) {
++		wl_list_remove(&surface->waiting_link);
++		wl_list_init(&surface->waiting_link);
++		resume_on_screen(surface, screen);
++	}
++}
++
+ static void
+ destroy_layer_surface(struct wl_resource *resource)
+ {
+ 	struct layer_surface *surface = wl_resource_get_user_data(resource);
+ 	bool had_screen = surface->screen != NULL;
+-	bool focused = swc.seat->keyboard->focus.view == surface->view;
++	bool focused = swc.seat && swc.seat->keyboard->focus.view == surface->view;
+ 
+ 	wl_list_remove(&surface->surface_destroy_listener.link);
+ 	wl_list_remove(&surface->surface_commit_listener.link);
+ 	wl_list_remove(&surface->modifier.link);
++	wl_list_remove(&surface->screen_destroy_listener.link);
++	wl_list_remove(&surface->waiting_link);
++	wl_list_remove(&surface->geometry_listener.link);
+ 	compositor_view_destroy(surface->view);
+ 	if (focused && swc.extensions->restore_focus)
+ 		swc.extensions->restore_focus();
+@@ -508,7 +616,8 @@ handle_surface_destroy(struct wl_listener *listener, void *data)
+ 
+ static struct layer_surface *
+ layer_surface_new(struct wl_client *client, uint32_t version, uint32_t id,
+-                  struct surface *surface, struct screen *screen, uint32_t layer)
++                  struct surface *surface, struct screen *screen, uint32_t layer,
++                  bool automatic)
+ {
+ 	struct layer_surface *layer_surface;
+ 
+@@ -531,7 +640,7 @@ layer_surface_new(struct wl_client *client, uint32_t version, uint32_t id,
+ 		goto error3;
+ 	}
+ 
+-	layer_surface->screen = screen;
++	layer_surface->automatic = automatic;
+ 	layer_surface->current.layer = layer;
+ 	layer_surface->current.exclusive_zone = 0;
+ 	layer_surface->current.exclusive_edge = 0;
+@@ -543,6 +652,11 @@ layer_surface_new(struct wl_client *client, uint32_t version, uint32_t id,
+ 	layer_surface->view_handler.impl = &view_handler_impl;
+ 	layer_surface->modifier.modify = modify;
+ 	wl_list_init(&layer_surface->modifier.link);
++	wl_list_init(&layer_surface->waiting_link);
++	wl_list_init(&layer_surface->screen_destroy_listener.link);
++	layer_surface->screen_destroy_listener.notify = handle_screen_destroy;
++	wl_list_init(&layer_surface->geometry_listener.link);
++	layer_surface->geometry_listener.notify = handle_screen_geometry;
+ 	wl_resource_set_implementation(layer_surface->resource, &layer_surface_impl,
+ 	                               layer_surface, destroy_layer_surface);
+ 	wl_resource_add_destroy_listener(surface->resource,
+@@ -550,7 +664,12 @@ layer_surface_new(struct wl_client *client, uint32_t version, uint32_t id,
+ 	wl_signal_add(&surface->signal.commit, &layer_surface->surface_commit_listener);
+ 	wl_list_insert(&layer_surface->view->base.handlers,
+ 	               &layer_surface->view_handler.link);
+-	wl_list_insert(&screen->modifiers, &layer_surface->modifier.link);
++	if (screen)
++		assign_screen(layer_surface, screen);
++	else if (automatic)
++		wl_list_insert(&waiting_surfaces, &layer_surface->waiting_link);
++	else
++		zwlr_layer_surface_v1_send_closed(layer_surface->resource);
+ 	restack_layer(layer_surface);
+ 
+ 	return layer_surface;
+@@ -606,9 +725,8 @@ get_layer_surface(struct wl_client *client, struct wl_resource *resource,
+ 		screen = NULL;
+ 	}
+ 
+-	if (!screen ||
+-	    !layer_surface_new(client, wl_resource_get_version(resource), id, surface,
+-	                       screen, layer)) {
++	if (!layer_surface_new(client, wl_resource_get_version(resource), id, surface,
++	                       screen, layer, !output_resource)) {
+ 		wl_client_post_no_memory(client);
+ 	}
+ }
+diff --git a/libswc/layer_shell.h b/libswc/layer_shell.h
+index 76e5432..75f3af2 100644
+--- a/libswc/layer_shell.h
++++ b/libswc/layer_shell.h
+@@ -3,6 +3,9 @@
+ 
+ struct wl_display;
+ struct wl_global;
++struct screen;
++
++void layer_shell_screen_added(struct screen *screen);
+ 
+ struct wl_global *
+ layer_shell_create(struct wl_display *display);
+diff --git a/libswc/output.c b/libswc/output.c
+index c63ca2a..32c81c4 100644
+--- a/libswc/output.c
++++ b/libswc/output.c
+@@ -1,4 +1,6 @@
+ #include "output.h"
++#include "compositor.h"
++#include "xdg_output.h"
+ #ifdef ENABLE_DRM
+ #include "drm.h"
+ #endif
+@@ -19,14 +21,53 @@ static const struct wl_output_interface output_impl = {
+     .release = destroy_resource,
+ };
+ 
++static void
++send_geometry(struct output *output, struct wl_resource *resource)
++{
++	const struct swc_rectangle *geom = &output->screen->base.geometry;
++
++	wl_output_send_geometry(resource, geom->x, geom->y, output->physical_width,
++	                        output->physical_height, WL_OUTPUT_SUBPIXEL_UNKNOWN,
++	                        "unknown", "unknown", WL_OUTPUT_TRANSFORM_NORMAL);
++}
++
++static void
++send_modes(struct output *output, struct wl_resource *resource)
++{
++	const struct mode *current = &output->screen->planes.primary.mode;
++	struct mode *mode;
++
++	wl_array_for_each(mode, &output->modes) {
++		uint32_t flags = mode->preferred ? WL_OUTPUT_MODE_PREFERRED : 0;
++		if (mode_equal(current, mode))
++			flags |= WL_OUTPUT_MODE_CURRENT;
++
++		wl_output_send_mode(resource, flags, mode->width, mode->height,
++		                    mode->refresh);
++	}
++}
++
++void
++output_update(struct output *output, bool modes_changed)
++{
++	struct wl_resource *resource;
++
++	wl_resource_for_each(resource, &output->resources) {
++		send_geometry(output, resource);
++		if (modes_changed)
++			send_modes(output, resource);
++	}
++	xdg_output_update_geometry(output);
++	wl_resource_for_each(resource, &output->resources)
++		if (wl_resource_get_version(resource) >= 2)
++			wl_output_send_done(resource);
++}
++
+ static void
+ bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+ {
+ 	struct output *output = data;
+-	struct screen *screen = output->screen;
+-	struct mode *mode = &screen->planes.primary.mode;
+ 	struct wl_resource *resource;
+-	uint32_t flags;
+ 
+ 	resource = wl_resource_create(client, &wl_output_interface, version, id);
+ 
+@@ -35,29 +76,16 @@ bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+ 		return;
+ 	}
+ 
+-	output->resource = resource;
+ 	wl_resource_set_implementation(resource, &output_impl, output,
+-	                               &remove_resource);
++	                               output ? remove_resource : NULL);
++	if (!output)
++		return;
++	struct screen *screen = output->screen;
+ 	wl_list_insert(&output->resources, wl_resource_get_link(resource));
+ 
+-	wl_output_send_geometry(resource, screen->base.geometry.x,
+-	                        screen->base.geometry.y, output->physical_width,
+-	                        output->physical_height, 0, "unknown", "unknown",
+-	                        WL_OUTPUT_TRANSFORM_NORMAL);
++	send_geometry(output, resource);
+ 
+-	wl_array_for_each(mode, &output->modes)
+-	{
+-		flags = 0;
+-		if (mode->preferred) {
+-			flags |= WL_OUTPUT_MODE_PREFERRED;
+-		}
+-		if (mode_equal(&screen->planes.primary.mode, mode)) {
+-			flags |= WL_OUTPUT_MODE_CURRENT;
+-		}
+-
+-		wl_output_send_mode(resource, flags, mode->width, mode->height,
+-		                    mode->refresh);
+-	}
++	send_modes(output, resource);
+ 
+ 	if (version >= 4) {
+ 		wl_output_send_name(resource, output->name);
+@@ -68,76 +96,70 @@ bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+ 		wl_output_send_scale(resource, 1);
+ 		wl_output_send_done(resource);
+ 	}
++	compositor_output_bound(screen, resource);
+ 	if (swc.extensions->output_bound)
+ 		swc.extensions->output_bound(&screen->base, resource);
+ }
+ 
+ #ifdef ENABLE_DRM
+-struct output *
+-output_new(drmModeConnectorPtr connector)
++struct mode *
++output_read_modes(drmModeConnector *connector, struct wl_array *array)
+ {
+-	struct output *output;
+-	struct mode *modes;
+-	const char *name;
+-	uint32_t i;
+-
+-	if (!(output = malloc(sizeof(*output)))) {
+-		ERROR("Failed to allocate output\n");
+-		goto error0;
+-	}
++	if (connector->count_modes <= 0)
++		return NULL;
+ 
+-	output->global = wl_global_create(swc.display, &wl_output_interface, 4,
+-	                                  output, &bind_output);
++	struct mode *modes = wl_array_add(array, connector->count_modes * sizeof(*modes));
++	if (!modes)
++		return NULL;
+ 
+-	if (!output->global) {
+-		ERROR("Failed to create output global\n");
+-		goto error1;
++	struct mode *preferred = modes;
++	for (int i = 0; i < connector->count_modes; ++i) {
++		mode_initialize(&modes[i], &connector->modes[i]);
++		if (modes[i].preferred)
++			preferred = &modes[i];
+ 	}
++	return preferred;
++}
+ 
++void
++output_set_modes(struct output *output, drmModeConnector *connector,
++                 struct wl_array *modes, struct mode *preferred)
++{
++	wl_array_release(&output->modes);
++	output->modes = *modes;
++	wl_array_init(modes);
++	output->preferred_mode = preferred;
+ 	output->physical_width = connector->mmWidth;
+ 	output->physical_height = connector->mmHeight;
+-	output->preferred_mode = NULL;
++}
++
++struct output *
++output_new(drmModeConnectorPtr connector, struct wl_array *modes, struct mode *preferred)
++{
++	struct output *output = calloc(1, sizeof(*output));
++	if (!output)
++		return NULL;
+ 
+ 	wl_list_init(&output->resources);
++	wl_list_init(&output->xdg_resources);
+ 	wl_array_init(&output->modes);
+ 	pixman_region32_init(&output->current_damage);
+ 	pixman_region32_init(&output->previous_damage);
+ 
++	output_set_modes(output, connector, modes, preferred);
+ 	output->connector = connector->connector_id;
+-
+-	if (connector->count_modes == 0) {
+-		goto error2;
+-	}
+-
+-	modes =
+-	    wl_array_add(&output->modes, connector->count_modes * sizeof(*modes));
+-	if (!modes) {
+-		goto error2;
+-	}
+-
+-	for (i = 0; i < connector->count_modes; ++i) {
+-		mode_initialize(&modes[i], &connector->modes[i]);
+-
+-		if (modes[i].preferred) {
+-			output->preferred_mode = &modes[i];
+-		}
+-	}
+-
+-	if (!output->preferred_mode) {
+-		output->preferred_mode = &modes[0];
+-	}
+-
+-	if (!(name = drmModeGetConnectorTypeName(connector->connector_type)))
+-		name = "UNKNOWN";
+-	snprintf(output->name, sizeof(output->name), "%s-%d", name, connector->connector_type_id);
++	const char *name = drmModeGetConnectorTypeName(connector->connector_type);
++	snprintf(output->name, sizeof(output->name), "%s-%d",
++	         name ? name : "UNKNOWN", connector->connector_type_id);
++	output->global = wl_global_create(swc.display, &wl_output_interface, 4,
++	                                  output, &bind_output);
++	if (!output->global)
++		goto fail;
+ 
+ 	return output;
+ 
+-error2:
+-	wl_global_destroy(output->global);
+-error1:
+-	free(output);
+-error0:
++fail:
++	output_destroy(output);
+ 	return NULL;
+ }
+ #endif
+@@ -159,6 +181,7 @@ output_new_fb(uint32_t width, uint32_t height, const char *name)
+ 		return NULL;
+ 	}
+ 	wl_list_init(&output->resources);
++	wl_list_init(&output->xdg_resources);
+ 	wl_array_init(&output->modes);
+ 	pixman_region32_init(&output->current_damage);
+ 	pixman_region32_init(&output->previous_damage);
+@@ -178,11 +201,20 @@ output_destroy(struct output *output)
+ {
+ 	struct wl_resource *resource, *tmp;
+ 
+-	wl_list_for_each_safe(resource, tmp, &output->resources, link)
+-		wl_resource_destroy(resource);
++	wl_resource_for_each_safe(resource, tmp, &output->resources)
++		{
++			wl_list_remove(wl_resource_get_link(resource));
++			wl_list_init(wl_resource_get_link(resource));
++			wl_resource_set_user_data(resource, NULL);
++		}
++	wl_resource_for_each_safe(resource, tmp, &output->xdg_resources) {
++		wl_list_remove(wl_resource_get_link(resource));
++		wl_list_init(wl_resource_get_link(resource));
++	}
+ 	pixman_region32_fini(&output->current_damage);
+ 	pixman_region32_fini(&output->previous_damage);
+ 	wl_array_release(&output->modes);
+-	wl_global_destroy(output->global);
++	if (output->global)
++		retire_global(output->global);
+ 	free(output);
+ }
+diff --git a/libswc/output.h b/libswc/output.h
+index 82d45cc..161f708 100644
+--- a/libswc/output.h
++++ b/libswc/output.h
+@@ -2,6 +2,7 @@
+ #define SWC_OUTPUT_H
+ 
+ #include <pixman.h>
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <wayland-util.h>
+ #ifdef ENABLE_DRM
+@@ -11,7 +12,6 @@
+ struct wl_display;
+ 
+ struct output {
+-	struct wl_resource *resource;
+ 	struct screen *screen;
+ 
+ 	char name[24];
+@@ -29,17 +29,22 @@ struct output {
+ #endif
+ 
+ 	struct wl_global *global;
+-	struct wl_list resources;
++	struct wl_list resources, xdg_resources;
+ 	struct wl_list link;
+ };
+ 
+ #ifdef ENABLE_DRM
+ struct output *
+-output_new(drmModeConnector *connector);
++output_new(drmModeConnector *connector, struct wl_array *modes, struct mode *preferred);
++struct mode *output_read_modes(drmModeConnector *connector, struct wl_array *modes);
++void output_set_modes(struct output *output, drmModeConnector *connector,
++                      struct wl_array *modes, struct mode *preferred);
+ #endif
+ struct output *
+ output_new_fb(uint32_t width, uint32_t height, const char *name);
+ void
++output_update(struct output *output, bool modes_changed);
++void
+ output_destroy(struct output *output);
+ 
+ #endif
+diff --git a/libswc/panel.c b/libswc/panel.c
+index 5434d38..a3e98ee 100644
+--- a/libswc/panel.c
++++ b/libswc/panel.c
+@@ -44,16 +44,26 @@ struct panel {
+ 	struct view_handler view_handler;
+ 	struct screen *screen;
+ 	struct screen_modifier modifier;
+-	uint32_t edge;
++	struct wl_listener screen_destroy_listener, geometry_listener;
++	uint32_t edge, length;
+ 	uint32_t offset, strut_size;
+ 	uint32_t y_offset;
+ 	bool docked;
+ };
+ 
++static uint32_t
++edge_length(const struct screen *screen, uint32_t edge)
++{
++	return edge <= SWC_PANEL_EDGE_BOTTOM ? screen->base.geometry.width
++	                                    : screen->base.geometry.height;
++}
++
+ static void
+ update_position(struct panel *panel)
+ {
+ 	int32_t x, y;
++	if (!panel->screen)
++		return;
+ 	struct swc_rectangle *screen = &panel->screen->base.geometry,
+ 	                     *view = &panel->view->base.geometry;
+ 
+@@ -81,52 +91,84 @@ update_position(struct panel *panel)
+ 	view_move(&panel->view->base, x, y);
+ }
+ 
++static void
++handle_screen_geometry(struct wl_listener *listener, void *data)
++{
++	struct panel *panel = wl_container_of(listener, panel, geometry_listener);
++	uint32_t length = edge_length(panel->screen, panel->edge);
++
++	update_position(panel);
++	if (length != panel->length) {
++		panel->length = length;
++		swc_panel_send_docked(panel->resource, length);
++	}
++}
++
++static void
++handle_screen_destroy(struct wl_listener *listener, void *data)
++{
++	struct panel *panel = wl_container_of(listener, panel, screen_destroy_listener);
++
++	wl_list_remove(&listener->link);
++	wl_list_init(&listener->link);
++	wl_list_remove(&panel->geometry_listener.link);
++	wl_list_init(&panel->geometry_listener.link);
++	wl_list_remove(&panel->modifier.link);
++	panel->screen = NULL;
++	panel->docked = false;
++	compositor_view_hide(panel->view);
++	if (swc.seat && swc.seat->keyboard->focus.view == panel->view) {
++		keyboard_set_focus(swc.seat->keyboard, NULL);
++		if (swc.extensions->restore_focus)
++			swc.extensions->restore_focus();
++	}
++}
++
+ static void
+ dock(struct wl_client *client, struct wl_resource *resource, uint32_t edge,
+      struct wl_resource *screen_resource, uint32_t focus)
+ {
+ 	struct panel *panel = wl_resource_get_user_data(resource);
+ 	struct screen *screen;
+-	uint32_t length;
+ 
+ 	if (screen_resource) {
+ 		screen = wl_resource_get_user_data(screen_resource);
+-	} else {
++	} else if (!wl_list_empty(&swc.screens)) {
+ 		screen = wl_container_of(swc.screens.next, screen, link);
++	} else {
++		screen = NULL;
+ 	}
+-
+-	switch (edge) {
+-	case SWC_PANEL_EDGE_TOP:
+-	case SWC_PANEL_EDGE_BOTTOM:
+-		length = screen->base.geometry.width;
+-		break;
+-	case SWC_PANEL_EDGE_LEFT:
+-	case SWC_PANEL_EDGE_RIGHT:
+-		length = screen->base.geometry.height;
+-		break;
+-	default:
++	if (!screen || edge > SWC_PANEL_EDGE_RIGHT)
+ 		return;
+-	}
+ 
+-	if (panel->screen && screen != panel->screen) {
+-		wl_list_remove(&panel->modifier.link);
+-		screen_update_usable_geometry(panel->screen);
++	if (panel->screen != screen) {
++		if (panel->screen) {
++			compositor_view_hide(panel->view);
++			wl_list_remove(&panel->screen_destroy_listener.link);
++			wl_list_remove(&panel->geometry_listener.link);
++			wl_list_remove(&panel->modifier.link);
++			screen_update_usable_geometry(panel->screen);
++		}
++		panel->screen = screen;
++		wl_signal_add(&screen->destroy_signal, &panel->screen_destroy_listener);
++		wl_signal_add(&screen->geometry_signal, &panel->geometry_listener);
++		wl_list_insert(&screen->modifiers, &panel->modifier.link);
++		panel->view->base.screen_limit = screen_mask(screen);
+ 	}
+-
+-	panel->screen = screen;
+ 	panel->edge = edge;
++	panel->length = edge_length(screen, edge);
+ 	panel->docked = true;
+ 
+ 	update_position(panel);
+ 	compositor_view_show(panel->view);
+ 	raise_window_top(panel->view);
+-	wl_list_insert(&screen->modifiers, &panel->modifier.link);
++	screen_update_usable_geometry(screen);
+ 
+ 	if (focus) {
+ 		keyboard_set_focus(swc.seat->keyboard, panel->view);
+ 	}
+ 
+-	swc_panel_send_docked(resource, length);
++	swc_panel_send_docked(resource, panel->length);
+ }
+ 
+ static void
+@@ -225,6 +267,9 @@ destroy_panel(struct wl_resource *resource)
+ {
+ 	struct panel *panel = wl_resource_get_user_data(resource);
+ 
++	wl_list_remove(&panel->surface_destroy_listener.link);
++	wl_list_remove(&panel->screen_destroy_listener.link);
++	wl_list_remove(&panel->geometry_listener.link);
+ 	if (panel->docked) {
+ 		wl_list_remove(&panel->modifier.link);
+ 		screen_update_usable_geometry(panel->screen);
+@@ -276,6 +321,10 @@ panel_new(struct wl_client *client, uint32_t version, uint32_t id,
+ 	panel->view->always_top = true;
+ 	panel->modifier.modify = &modify;
+ 	panel->screen = NULL;
++	panel->screen_destroy_listener.notify = handle_screen_destroy;
++	wl_list_init(&panel->screen_destroy_listener.link);
++	wl_list_init(&panel->geometry_listener.link);
++	panel->geometry_listener.notify = handle_screen_geometry;
+ 	panel->offset = 0;
+ 	panel->y_offset = 0;
+ 	panel->strut_size = 0;
+diff --git a/libswc/plane.c b/libswc/plane.c
+index df52954..e6c5b90 100644
+--- a/libswc/plane.c
++++ b/libswc/plane.c
+@@ -161,6 +161,8 @@ plane_new(uint32_t id)
+ 		}
+ 	}
+ 	drmModeFreeObjectProperties(props);
++	if (plane->type < 0)
++		goto error1;
+ 	plane->swc_listener.notify = &handle_swc_event;
+ 	wl_signal_add(&swc.event_signal, &plane->swc_listener);
+ 	view_initialize(&plane->view, &view_impl);
+diff --git a/libswc/pointer.c b/libswc/pointer.c
+index 9b4d579..9eb36a9 100644
+--- a/libswc/pointer.c
++++ b/libswc/pointer.c
+@@ -218,6 +218,8 @@ attach(struct view *view, struct wld_buffer *buffer)
+ 
+ #ifdef ENABLE_DRM
+ 	wl_list_for_each(screen, &swc.screens, link) {
++		if (!screen->planes.cursor)
++			continue;
+ 		view_attach(&screen->planes.cursor->view,
+ 		            buffer ? pointer->cursor.buffer : NULL);
+ 		view_update(&screen->planes.cursor->view);
+@@ -242,6 +244,8 @@ move(struct view *view, int32_t x, int32_t y)
+ 
+ #ifdef ENABLE_DRM
+ 	wl_list_for_each(screen, &swc.screens, link) {
++		if (!screen->planes.cursor)
++			continue;
+ 		view_move(&screen->planes.cursor->view, view->geometry.x,
+ 		          view->geometry.y);
+ 		view_update(&screen->planes.cursor->view);
+@@ -508,12 +512,15 @@ client_handle_frame(struct pointer_handler *handler)
+ bool
+ pointer_initialize(struct pointer *pointer)
+ {
+-	struct screen *screen = wl_container_of(swc.screens.next, screen, link);
+-	struct swc_rectangle *geom = &screen->base.geometry;
++	struct screen *screen;
+ 
+-	/* Center cursor in the geometry of the first screen. */
+-	pointer->x = wl_fixed_from_int(geom->x + geom->width / 2);
+-	pointer->y = wl_fixed_from_int(geom->y + geom->height / 2);
++	pointer->x = pointer->y = 0;
++	if (!wl_list_empty(&swc.screens)) {
++		screen = wl_container_of(swc.screens.next, screen, link);
++		const struct swc_rectangle *geom = &screen->base.geometry;
++		pointer->x = wl_fixed_from_int(geom->x + geom->width / 2);
++		pointer->y = wl_fixed_from_int(geom->y + geom->height / 2);
++	}
+ 	pointer->focus_handler.enter = enter;
+ 	pointer->focus_handler.leave = leave;
+ 	pointer->client_handler.motion = client_handle_motion;
+@@ -586,10 +593,12 @@ clip_position(struct pointer *pointer, wl_fixed_t fx, wl_fixed_t fy)
+ 	if (!pixman_region32_contains_point(&pointer->region, x, y, NULL)) {
+ 		if (!pixman_region32_contains_point(&pointer->region, last_x, last_y,
+ 		                                    &box)) {
+-			WARNING("cursor is not in the visible screen area\n");
+-			pointer->x = 0;
+-			pointer->y = 0;
+-			return;
++			int count;
++			const pixman_box32_t *rects =
++			    pixman_region32_rectangles(&pointer->region, &count);
++			if (!count)
++				return;
++			box = rects[0];
+ 		}
+ 
+ 		/* Do some clipping. */
+@@ -605,7 +614,21 @@ void
+ pointer_set_region(struct pointer *pointer, pixman_region32_t *region)
+ {
+ 	pixman_region32_copy(&pointer->region, region);
+-	clip_position(pointer, pointer->x, pointer->y);
++	if (!pixman_region32_not_empty(region)) {
++		pointer_set_focus(pointer, NULL);
++		view_set_screens(&pointer->cursor.view, 0);
++		return;
++	}
++#ifdef ENABLE_DRM
++	struct screen *screen;
++	wl_list_for_each(screen, &swc.screens, link)
++		if (screen->planes.cursor)
++			view_attach(&screen->planes.cursor->view,
++			            pointer->cursor.view.buffer ? pointer->cursor.buffer : NULL);
++#endif
++	pointer_handle_absolute_motion(pointer, get_time(), pointer->x, pointer->y);
++	view_update_screens(&pointer->cursor.view);
++	pointer_handle_frame(pointer);
+ }
+ 
+ static void
+@@ -772,6 +795,9 @@ pointer_handle_absolute_motion(struct pointer *pointer, uint32_t time,
+ {
+ 	struct pointer_handler *handler;
+ 
++	if (!pixman_region32_not_empty(&pointer->region))
++		return;
++
+ 	clip_position(pointer, x, y);
+ 
+ 	wl_list_for_each(handler, &pointer->handlers, link)
+diff --git a/libswc/primary_plane.c b/libswc/primary_plane.c
+index 09589bc..0c9d8ce 100644
+--- a/libswc/primary_plane.c
++++ b/libswc/primary_plane.c
+@@ -25,6 +25,7 @@
+ #include "event.h"
+ #ifdef ENABLE_DRM
+ #include "drm.h"
++#include "screen.h"
+ #else
+ #include "compositor.h"
+ #include "fb.h"
+@@ -52,6 +53,7 @@ send_frame(void *data)
+ {
+ 	struct primary_plane *plane = data;
+ 
++	plane->frame_idle = NULL;
+ 	view_frame(&plane->view, get_time());
+ }
+ 
+@@ -64,27 +66,37 @@ attach(struct view *view, struct wld_buffer *buffer)
+ 	int ret;
+ 
+ 	fb = drm_get_framebuffer(buffer);
++	if (buffer && !fb)
++		return -EIO;
+ 	if (plane->need_modeset) {
+ 		ret = drmModeSetCrtc(swc.drm->fd, plane->crtc, fb, 0, 0,
+-		                     plane->connectors.data, plane->connectors.size / 4,
++		                     &plane->connector, 1,
+ 		                     &plane->mode.info);
+ 
+ 		if (ret == 0) {
+-			wl_event_loop_add_idle(swc.event_loop, &send_frame, plane);
++			plane->frame_idle = wl_event_loop_add_idle(swc.event_loop, &send_frame, plane);
+ 			plane->need_modeset = false;
++			plane->configured = true;
++			drm_crtc_used(plane->crtc);
+ 		} else {
+-			ERROR("Could not set CRTC to next framebuffer: %s\n",
+-			      strerror(-ret));
+-			return ret;
++			int error = errno;
++			ERROR("Could not set CRTC to next framebuffer: %s\n", strerror(error));
++			return -error;
+ 		}
+ 	} else {
++		/* The kernel can complete a flip after unplug and CRTC reuse.
++		 * Never give it a pointer into a screen that may be freed. */
++		static uintptr_t next_id;
++		if (++next_id == 0)
++			++next_id;
+ 		ret = drmModePageFlip(swc.drm->fd, plane->crtc, fb,
+-		                      DRM_MODE_PAGE_FLIP_EVENT, &plane->drm_handler);
++		                      DRM_MODE_PAGE_FLIP_EVENT, (void *)next_id);
+ 
+ 		if (ret < 0) {
+ 			ERROR("Page flip failed: %s\n", strerror(errno));
+ 			return ret;
+ 		}
++		plane->flip_id = next_id;
+ 	}
+ 
+ 	return 0;
+@@ -92,7 +104,7 @@ attach(struct view *view, struct wld_buffer *buffer)
+ 	if (!fb_present(buffer, view->geometry.x, view->geometry.y)) {
+ 		return -1;
+ 	}
+-	wl_event_loop_add_idle(swc.event_loop, &send_frame, plane);
++	plane->frame_idle = wl_event_loop_add_idle(swc.event_loop, &send_frame, plane);
+ 	return 0;
+ #endif
+ }
+@@ -111,14 +123,33 @@ static const struct view_impl view_impl = {
+ };
+ 
+ #ifdef ENABLE_DRM
+-static void
+-handle_page_flip(struct drm_handler *handler, uint32_t time)
++void
++primary_plane_page_flip(uintptr_t id, uint32_t time)
+ {
+-	struct primary_plane *plane = wl_container_of(handler, plane, drm_handler);
+-	view_frame(&plane->view, time);
++	struct screen *screen;
++	wl_list_for_each(screen, &swc.screens, link) {
++		struct primary_plane *plane = &screen->planes.primary;
++		if (id && plane->flip_id == id) {
++			plane->flip_id = 0;
++			view_frame(&plane->view, time);
++			return;
++		}
++	}
+ }
+ #endif
+ 
++static void
++cancel_frame(struct primary_plane *plane)
++{
++#ifdef ENABLE_DRM
++	plane->flip_id = 0;
++#endif
++	if (plane->frame_idle) {
++		wl_event_source_remove(plane->frame_idle);
++		plane->frame_idle = NULL;
++	}
++}
++
+ static void
+ handle_swc_event(struct wl_listener *listener, void *data)
+ {
+@@ -134,48 +165,58 @@ handle_swc_event(struct wl_listener *listener, void *data)
+ 		compositor_damage_all();
+ #endif
+ 		break;
++#ifdef ENABLE_DRM
++	case SWC_EVENT_DEACTIVATED:
++		/* The old flip might never complete after we lose DRM master. */
++		cancel_frame(plane);
++		break;
++#endif
+ 	}
+ }
+ 
+ bool
+-#ifdef ENABLE_DRM
+-primary_plane_initialize(struct primary_plane *plane, uint32_t crtc,
+-                         struct mode *mode, uint32_t *connectors,
+-                         uint32_t num_connectors)
+-#else
+-primary_plane_initialize(struct primary_plane *plane, struct mode *mode)
+-#endif
++primary_plane_stop(struct primary_plane *plane)
+ {
+ #ifdef ENABLE_DRM
+-	uint32_t *plane_connectors;
+-
+-	if (!(plane->original_crtc_state = drmModeGetCrtc(swc.drm->fd, crtc))) {
+-		ERROR("Failed to get CRTC state for CRTC %u: %s\n", crtc,
+-		      strerror(errno));
+-		goto error0;
+-	}
+-
+-	wl_array_init(&plane->connectors);
+-	plane_connectors = wl_array_add(&plane->connectors,
+-	                                num_connectors * sizeof(connectors[0]));
+-
+-	if (!plane_connectors) {
+-		ERROR("Failed to allocate connector array\n");
+-		goto error1;
++	if (swc.active && plane->configured && swc.seat &&
++	    drmModeSetCrtc(swc.drm->fd, plane->crtc, 0, 0, 0, NULL, 0, NULL) < 0) {
++		WARNING("Could not disable CRTC %u: %s\n", plane->crtc, strerror(errno));
++		return false;
+ 	}
++	plane->configured = false;
++	plane->need_modeset = true;
++#endif
++	cancel_frame(plane);
++	return true;
++}
+ 
+-	memcpy(plane_connectors, connectors,
+-	       num_connectors * sizeof(connectors[0]));
++#ifdef ENABLE_DRM
++void
++primary_plane_set_mode(struct primary_plane *plane, uint32_t crtc,
++                       const struct mode *mode)
++{
+ 	plane->crtc = crtc;
+-	plane->need_modeset = true;
+-	view_initialize(&plane->view, &view_impl);
+-	plane->view.geometry.width = mode->width;
+-	plane->view.geometry.height = mode->height;
+-	plane->drm_handler.page_flip = &handle_page_flip;
+-	plane->swc_listener.notify = &handle_swc_event;
+ 	plane->mode = *mode;
++	plane->need_modeset = true;
++	view_set_size(&plane->view, mode->width, mode->height);
++}
++#endif
++
++bool
++#ifdef ENABLE_DRM
++primary_plane_initialize(struct primary_plane *plane, uint32_t crtc,
++                         struct mode *mode, uint32_t connector)
+ #else
++primary_plane_initialize(struct primary_plane *plane, struct mode *mode)
++#endif
++{
+ 	view_initialize(&plane->view, &view_impl);
++#ifdef ENABLE_DRM
++	if (!drm_save_crtc(crtc))
++		return false;
++	plane->connector = connector;
++	primary_plane_set_mode(plane, crtc, mode);
++#else
+ 	plane->view.geometry.width = mode->width;
+ 	plane->view.geometry.height = mode->height;
+ 	plane->mode = *mode;
+@@ -184,25 +225,12 @@ primary_plane_initialize(struct primary_plane *plane, struct mode *mode)
+ 	wl_signal_add(&swc.event_signal, &plane->swc_listener);
+ 
+ 	return true;
+-
+-#ifdef ENABLE_DRM
+-error1:
+-	drmModeFreeCrtc(plane->original_crtc_state);
+-error0:
+-	return false;
+-#endif
+ }
+ 
+ void
+ primary_plane_finalize(struct primary_plane *plane)
+ {
+ 	wl_list_remove(&plane->swc_listener.link);
+-#ifdef ENABLE_DRM
+-	wl_array_release(&plane->connectors);
+-	drmModeCrtcPtr crtc = plane->original_crtc_state;
+-	drmModeSetCrtc(swc.drm->fd, crtc->crtc_id, crtc->buffer_id, crtc->x,
+-	               crtc->y, NULL, 0, &crtc->mode);
+-	drmModeFreeCrtc(crtc);
+-#endif
++	primary_plane_stop(plane);
+ 	view_finalize(&plane->view);
+ }
+diff --git a/libswc/primary_plane.h b/libswc/primary_plane.h
+index 55335ca..df6f2f9 100644
+--- a/libswc/primary_plane.h
++++ b/libswc/primary_plane.h
+@@ -36,28 +36,31 @@
+ 
+ struct primary_plane {
+ #ifdef ENABLE_DRM
+-	uint32_t crtc;
+-	drmModeCrtcPtr original_crtc_state;
++	uint32_t crtc, connector;
++	bool configured;
+ #endif
+ 	struct mode mode;
+ 	struct view view;
+ #ifdef ENABLE_DRM
+-	struct wl_array connectors;
+ 	bool need_modeset;
+-	struct drm_handler drm_handler;
++	uintptr_t flip_id;
+ #endif
+ 	struct wl_listener swc_listener;
++	struct wl_event_source *frame_idle;
+ };
+ 
+ #ifdef ENABLE_DRM
++void primary_plane_page_flip(uintptr_t id, uint32_t time);
+ bool
+ primary_plane_initialize(struct primary_plane *plane, uint32_t crtc,
+-                         struct mode *mode, uint32_t *connectors,
+-                         uint32_t num_connectors);
++                         struct mode *mode, uint32_t connector);
++void primary_plane_set_mode(struct primary_plane *plane, uint32_t crtc,
++                            const struct mode *mode);
+ #else
+ bool
+ primary_plane_initialize(struct primary_plane *plane, struct mode *mode);
+ #endif
++bool primary_plane_stop(struct primary_plane *plane);
+ void
+ primary_plane_finalize(struct primary_plane *plane);
+ 
+diff --git a/libswc/screen.c b/libswc/screen.c
+index c0f1eb0..6dea59b 100644
+--- a/libswc/screen.c
++++ b/libswc/screen.c
+@@ -27,7 +27,9 @@
+ #else
+ #include "fb.h"
+ #endif
++#include "compositor.h"
+ #include "event.h"
++#include "layer_shell.h"
+ #include "internal.h"
+ #include "mode.h"
+ #include "output.h"
+@@ -35,6 +37,7 @@
+ #include "plane.h"
+ #endif
+ #include "pointer.h"
++#include "seat.h"
+ #include "util.h"
+ 
+ #include "swc-server-protocol.h"
+@@ -43,6 +46,9 @@
+ #define INTERNAL(s) ((struct screen *)(s))
+ 
+ static struct screen *active_screen;
++static bool updating_pointer_region, updating_screens, screens_changed;
++
++static void apply_screen_updates(void);
+ static const struct swc_screen_handler null_handler;
+ 
+ static bool
+@@ -78,10 +84,7 @@ screens_initialize(void)
+ 	    fb_create_screens(&swc.screens)
+ #endif
+ 	) {
+-		return false;
+-	}
+-
+-	if (wl_list_empty(&swc.screens)) {
++		screens_finalize();
+ 		return false;
+ 	}
+ 
+@@ -110,8 +113,9 @@ bind_screen(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+ 		return;
+ 	}
+ 
+-	wl_resource_set_implementation(resource, NULL, screen, &remove_resource);
+-	wl_list_insert(&screen->resources, wl_resource_get_link(resource));
++	wl_resource_set_implementation(resource, NULL, screen, screen ? remove_resource : NULL);
++	if (screen)
++		wl_list_insert(&screen->resources, wl_resource_get_link(resource));
+ }
+ 
+ struct screen *
+@@ -128,7 +132,7 @@ screen_new(struct output *output)
+ 	wl_list_for_each(screen, &swc.screens, link) x =
+ 	    MAX(x, screen->base.geometry.x + screen->base.geometry.width);
+ 
+-	if (!(screen = malloc(sizeof(*screen)))) {
++	if (!(screen = calloc(1, sizeof(*screen)))) {
+ 		goto error0;
+ 	}
+ 
+@@ -145,13 +149,14 @@ screen_new(struct output *output)
+ 	if (!primary_plane_initialize(&screen->planes.primary,
+ 	                              crtc,
+ 	                              output->preferred_mode,
+-	                              &output->connector,
+-	                              1)) {
++	                              output->connector)) {
+ 		ERROR("Failed to initialize primary plane\n");
+ 		goto error2;
+ 	}
+ 
+-	cursor_plane->screen = screen;
++	if (cursor_plane) {
++		cursor_plane->screen = screen;
++	}
+ 	screen->planes.cursor = cursor_plane;
+ #else
+ 	if (!primary_plane_initialize(&screen->planes.primary,
+@@ -164,31 +169,162 @@ screen_new(struct output *output)
+ 
+ 	screen->handler = &null_handler;
+ 	wl_signal_init(&screen->destroy_signal);
++	wl_signal_init(&screen->geometry_signal);
+ 	wl_list_init(&screen->resources);
++	wl_list_init(&screen->link);
+ 	wl_list_init(&screen->outputs);
+ 	wl_list_insert(&screen->outputs, &output->link);
++	output->screen = screen;
+ 	wl_list_init(&screen->modifiers);
+ 
+ 	view_move(&screen->planes.primary.view, x, 0);
+ 	screen->base.geometry = screen->planes.primary.view.geometry;
+ 	screen->base.usable_geometry = screen->base.geometry;
+ 
+-	swc.manager->new_screen(&screen->base);
+-
+ 	return screen;
+ 
+ error2:
+-	wl_global_destroy(screen->global);
++	retire_global(screen->global);
+ error1:
+ 	free(screen);
+ error0:
+ 	return NULL;
+ }
+ 
++bool
++screen_register(struct screen *screen)
++{
++	struct screen *other;
++	uint32_t ids = 0;
++
++	wl_list_for_each(other, &swc.screens, link)
++		ids |= screen_mask(other);
++
++	if (ids == UINT32_MAX)
++		return false;
++
++	for (screen->id = 0; ids & screen_mask(screen); ++screen->id)
++		;
++
++	if (!compositor_add_screen(screen))
++		return false;
++
++	screen->registered = true;
++	wl_list_insert(swc.screens.prev, &screen->link);
++	swc.manager->new_screen(&screen->base);
++	layer_shell_screen_added(screen);
++	screens_changed = true;
++	apply_screen_updates();
++	return true;
++}
++
++void
++screens_update_pointer(void)
++{
++	struct screen *screen;
++	pixman_region32_t region;
++
++	if (!swc.seat)
++		return;
++
++	pixman_region32_init(&region);
++	wl_list_for_each(screen, &swc.screens, link) {
++		const struct swc_rectangle *geom = &screen->base.geometry;
++		pixman_region32_union_rect(&region, &region, geom->x, geom->y,
++		                           geom->width, geom->height);
++	}
++
++	/* Moving the pointer into the new region is not a user focus change. */
++	updating_pointer_region = true;
++	pointer_set_region(swc.seat->pointer, &region);
++	updating_pointer_region = false;
++	pixman_region32_fini(&region);
++}
++
++static void
++compact_layout(void)
++{
++	struct screen *screen;
++	struct output *output;
++	int32_t x = 0;
++
++	wl_list_for_each(screen, &swc.screens, link) {
++		bool moved = screen->base.geometry.x != x;
++		if (moved || screen->output_changed) {
++			view_move(&screen->planes.primary.view, x, 0);
++			screen->base.geometry = screen->planes.primary.view.geometry;
++			wl_list_for_each(output, &screen->outputs, link)
++				output_update(output, screen->output_changed);
++			if (moved || screen->resized) {
++				wl_signal_emit(&screen->geometry_signal, &screen->resized);
++				screen_update_usable_geometry(screen);
++				if (screen->handler->geometry_changed)
++					screen->handler->geometry_changed(screen->handler_data);
++			}
++			screen->output_changed = screen->resized = false;
++		}
++		x += screen->base.geometry.width;
++	}
++}
++
++static void
++apply_screen_updates(void)
++{
++	if (updating_screens || !screens_changed)
++		return;
++	screens_changed = false;
++	compact_layout();
++	compositor_update_screens();
++	screens_update_pointer();
++}
++
++#ifdef ENABLE_DRM
++void
++screens_begin_update(void)
++{
++	updating_screens = true;
++}
++
++void
++screens_end_update(void)
++{
++	updating_screens = false;
++	apply_screen_updates();
++}
++#endif
++
++void
++screen_output_changed(struct screen *screen)
++{
++	const struct swc_rectangle *geom = &screen->planes.primary.view.geometry;
++	screen->resized = screen->base.geometry.width != geom->width ||
++	                  screen->base.geometry.height != geom->height;
++	screen->output_changed = true;
++	screens_changed = true;
++	apply_screen_updates();
++}
++
+ void
+ screen_destroy(struct screen *screen)
+ {
+ 	struct output *output, *next;
++	struct wl_resource *resource, *tmp;
++	struct screen *other, *replacement = NULL;
++
++	if (screen->registered) {
++		compositor_remove_screen(screen);
++		if (swc.seat) {
++			struct view *cursor = &swc.seat->pointer->cursor.view;
++			view_set_screens(cursor, cursor->screens & ~screen_mask(screen));
++		}
++		wl_list_remove(&screen->link);
++		wl_list_for_each(other, &swc.screens, link) {
++			if (!other->removing) {
++				replacement = other;
++				break;
++			}
++		}
++	}
+ 
+ 	if (active_screen == screen) {
+ 		active_screen = NULL;
+@@ -196,7 +332,13 @@ screen_destroy(struct screen *screen)
+ 	if (screen->handler->destroy) {
+ 		screen->handler->destroy(screen->handler_data);
+ 	}
+-	wl_signal_emit(&screen->destroy_signal, NULL);
++	wl_signal_emit_mutable(&screen->destroy_signal, replacement);
++	wl_resource_for_each_safe(resource, tmp, &screen->resources) {
++		wl_list_remove(wl_resource_get_link(resource));
++		wl_list_init(wl_resource_get_link(resource));
++		wl_resource_set_user_data(resource, NULL);
++	}
++	retire_global(screen->global);
+ 	wl_list_for_each_safe(output, next, &screen->outputs, link)
+ 	    output_destroy(output);
+ 	primary_plane_finalize(&screen->planes.primary);
+@@ -205,6 +347,10 @@ screen_destroy(struct screen *screen)
+ 		plane_destroy(screen->planes.cursor);
+ 	}
+ #endif
++	if (screen->registered) {
++		screens_changed = true;
++		apply_screen_updates();
++	}
+ 	free(screen);
+ }
+ 
+@@ -243,6 +389,8 @@ screen_update_usable_geometry(struct screen *screen)
+ 			screen->handler->usable_geometry_changed(screen->handler_data);
+ 		}
+ 	}
++	pixman_region32_fini(&usable);
++	pixman_region32_fini(&total_usable);
+ }
+ 
+ bool
+@@ -254,6 +402,9 @@ handle_motion(struct pointer_handler *handler,
+ 	struct screen *screen;
+ 	int32_t x = wl_fixed_to_int(fx), y = wl_fixed_to_int(fy);
+ 
++	if (updating_pointer_region)
++		return false;
++
+ 	wl_list_for_each(screen, &swc.screens, link)
+ 	{
+ 		if (rectangle_contains_point(&screen->base.geometry, x, y)) {
+diff --git a/libswc/screen.h b/libswc/screen.h
+index d53b566..7a7f790 100644
+--- a/libswc/screen.h
++++ b/libswc/screen.h
+@@ -49,8 +49,9 @@ struct screen {
+ 	const struct swc_screen_handler *handler;
+ 	void *handler_data;
+ 
+-	struct wl_signal destroy_signal;
++	struct wl_signal destroy_signal, geometry_signal;
+ 	uint8_t id;
++	bool registered, removing, output_changed, resized;
+ #ifdef ENABLE_DRM
+ 	uint32_t crtc;
+ #endif
+@@ -76,17 +77,24 @@ screens_finalize(void);
+ #ifdef ENABLE_DRM
+ struct screen *
+ screen_new(uint32_t crtc, struct output *output, struct plane *cursor_plane);
++void screens_begin_update(void);
++void screens_end_update(void);
+ #else
+ struct screen *
+ screen_new(struct output *output);
+ #endif
++bool
++screen_register(struct screen *screen);
++void screen_output_changed(struct screen *screen);
++void
++screens_update_pointer(void);
+ void
+ screen_destroy(struct screen *screen);
+ 
+ static inline uint32_t
+ screen_mask(struct screen *screen)
+ {
+-	return 1 << screen->id;
++	return UINT32_C(1) << screen->id;
+ }
+ 
+ void
+diff --git a/libswc/seat.c b/libswc/seat.c
+index ef40885..061cafa 100644
+--- a/libswc/seat.c
++++ b/libswc/seat.c
+@@ -295,16 +295,18 @@ handle_libinput_data(int fd, uint32_t mask, void *data)
+ 			pointer_handle_frame(&seat->pointer);
+ 			break;
+ 		case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
++			if (wl_list_empty(&swc.screens))
++				break;
+ 			screen = wl_container_of(swc.screens.next, screen, link);
+ 			rect = &screen->base.geometry;
+ 			event.p = libinput_event_get_pointer_event(generic_event);
+ 			time = libinput_event_pointer_get_time(event.p);
+ 			x = wl_fixed_from_double(
+ 			    libinput_event_pointer_get_absolute_x_transformed(event.p,
+-			                                                      rect->width));
++			                                                      rect->width) + rect->x);
+ 			y = wl_fixed_from_double(
+ 			    libinput_event_pointer_get_absolute_y_transformed(
+-			        event.p, rect->height));
++			        event.p, rect->height) + rect->y);
+ 			pointer_handle_absolute_motion(&seat->pointer, time, x, y);
+ 			pointer_handle_frame(&seat->pointer);
+ 			break;
+diff --git a/libswc/shell_surface.c b/libswc/shell_surface.c
+index 057163f..8bb8b8c 100644
+--- a/libswc/shell_surface.c
++++ b/libswc/shell_surface.c
+@@ -139,13 +139,6 @@ set_fullscreen(struct wl_client *client, struct wl_resource *resource,
+                struct wl_resource *output_resource)
+ {
+ 	struct shell_surface *shell_surface = wl_resource_get_user_data(resource);
+-	struct output *output =
+-	    output_resource ? wl_resource_get_user_data(output_resource) : NULL;
+-	struct screen *screen;
+-
+-	screen = output ? output->screen
+-	                : wl_container_of(swc.screens.next, screen, link);
+-
+ 	/* TODO: Handle fullscreen windows. */
+ 
+ 	window_manage(&shell_surface->window);
+diff --git a/libswc/surface.c b/libswc/surface.c
+index 54479be..f9c6a94 100644
+--- a/libswc/surface.c
++++ b/libswc/surface.c
+@@ -150,9 +150,9 @@ handle_screens(struct view_handler *handler, uint32_t entered, uint32_t left)
+ 
+ 		wl_list_for_each(output, &screen->outputs, link)
+ 		{
+-			resource = wl_resource_find_for_client(&output->resources, client);
+-
+-			if (resource) {
++			wl_resource_for_each(resource, &output->resources) {
++				if (wl_resource_get_client(resource) != client)
++					continue;
+ 				if (entered & screen_mask(screen)) {
+ 					wl_surface_send_enter(surface->resource, resource);
+ 				} else if (left & screen_mask(screen)) {
+diff --git a/libswc/swc.c b/libswc/swc.c
+index 9bfd48b..c671b04 100644
+--- a/libswc/swc.c
++++ b/libswc/swc.c
+@@ -80,10 +80,6 @@ struct swc swc = {
+ static void
+ setup_compositor(void)
+ {
+-	pixman_region32_t pointer_region;
+-	struct screen *screen;
+-	struct swc_rectangle *geom;
+-
+ 	wl_list_insert(&swc.seat->keyboard->handlers,
+ 	               &swc.bindings->keyboard_handler->link);
+ 	wl_list_insert(&swc.seat->pointer->handlers,
+@@ -94,18 +90,7 @@ setup_compositor(void)
+ 	wl_signal_add(&swc.seat->pointer->focus.event_signal,
+ 	              &window_enter_listener);
+ 
+-	/* Calculate pointer region */
+-	pixman_region32_init(&pointer_region);
+-
+-	wl_list_for_each(screen, &swc.screens, link)
+-	{
+-		geom = &screen->base.geometry;
+-		pixman_region32_union_rect(&pointer_region, &pointer_region, geom->x,
+-		                           geom->y, geom->width, geom->height);
+-	}
+-
+-	pointer_set_region(swc.seat->pointer, &pointer_region);
+-	pixman_region32_fini(&pointer_region);
++	screens_update_pointer();
+ }
+ 
+ void
+@@ -331,6 +316,7 @@ error10:
+ 	wl_global_destroy(swc.shell);
+ error9:
+ 	seat_destroy(swc.seat);
++	swc.seat = NULL;
+ error8:
+ 	wl_global_destroy(swc.data_device_manager);
+ error7:
+@@ -371,9 +357,10 @@ swc_finalize(void)
+ 	wl_global_destroy(swc.xdg_shell);
+ 	wl_global_destroy(swc.shell);
+ 	seat_destroy(swc.seat);
++	swc.seat = NULL;
+ 	wl_global_destroy(swc.data_device_manager);
+-	compositor_finalize();
+ 	screens_finalize();
++	compositor_finalize();
+ 	wl_global_destroy(swc.subcompositor);
+ 	bindings_finalize();
+ 	shm_destroy(swc.shm);
+diff --git a/libswc/util.c b/libswc/util.c
+index 79de367..b6d600e 100644
+--- a/libswc/util.c
++++ b/libswc/util.c
+@@ -32,6 +32,18 @@ pixman_box32_t infinite_extents = {
+     .y2 = INT32_MAX,
+ };
+ 
++void
++retire_global(struct wl_global *global)
++{
++	/* Accept binds already sent by clients that have not seen global_remove.
++	 * Older Wayland releases retain the inert global until display destruction. */
++	wl_global_set_user_data(global, NULL);
++#ifdef HAVE_WL_GLOBAL_WITHDRAWN
++	wl_global_set_withdrawn_listener(global, wl_global_destroy);
++#endif
++	wl_global_remove(global);
++}
++
+ void
+ remove_resource(struct wl_resource *resource)
+ {
+diff --git a/libswc/util.h b/libswc/util.h
+index 9054588..4e1bbc8 100644
+--- a/libswc/util.h
++++ b/libswc/util.h
+@@ -64,7 +64,10 @@
+ 
+ struct wl_resource;
+ struct wl_client;
++struct wl_global;
+ 
++void
++retire_global(struct wl_global *global);
+ void
+ remove_resource(struct wl_resource *resource);
+ void
+diff --git a/libswc/xdg_output.c b/libswc/xdg_output.c
+index db9b3dc..ba9925b 100644
+--- a/libswc/xdg_output.c
++++ b/libswc/xdg_output.c
+@@ -32,13 +32,33 @@ static const struct zxdg_output_v1_interface output_impl = {
+ 	.destroy = destroy_resource,
+ };
+ 
++static void
++send_geometry(struct output *output, struct wl_resource *resource)
++{
++	const struct swc_rectangle *geom = &output->screen->base.geometry;
++
++	zxdg_output_v1_send_logical_position(resource, geom->x, geom->y);
++	zxdg_output_v1_send_logical_size(resource, geom->width, geom->height);
++}
++
++void
++xdg_output_update_geometry(struct output *output)
++{
++	struct wl_resource *resource;
++
++	wl_resource_for_each(resource, &output->xdg_resources) {
++		send_geometry(output, resource);
++		if (wl_resource_get_version(resource) < 3)
++			zxdg_output_v1_send_done(resource);
++	}
++}
++
+ static void
+ get_output(struct wl_client *client, struct wl_resource *resource, uint32_t id, struct wl_resource *output_resource)
+ {
+ 	struct output *output =
+ 	    wl_resource_get_user_data(output_resource);
+-	struct swc_rectangle *geom = &output->screen->base.geometry;
+-	struct wl_resource *wl_output_resource;
++	struct wl_resource *wl_output_resource = output_resource;
+ 
+ 	resource = wl_resource_create(client, &zxdg_output_v1_interface, wl_resource_get_version(resource), id);
+ 	if (!resource) {
+@@ -46,17 +66,18 @@ get_output(struct wl_client *client, struct wl_resource *resource, uint32_t id,
+ 		return;
+ 	}
+ 
+-	wl_resource_set_implementation(resource, &output_impl, NULL, NULL);
+-	zxdg_output_v1_send_logical_position(resource, geom->x, geom->y);
+-	zxdg_output_v1_send_logical_size(resource, geom->width, geom->height);
++	wl_resource_set_implementation(resource, &output_impl, NULL,
++	                               output ? remove_resource : NULL);
++	if (!output)
++		return;
++	wl_list_insert(&output->xdg_resources, wl_resource_get_link(resource));
++	send_geometry(output, resource);
+ 	if (wl_resource_get_version(resource) >= 2) {
+ 		zxdg_output_v1_send_name(resource, output->name);
+ 		zxdg_output_v1_send_description(resource, output->name);
+ 	}
+-	zxdg_output_v1_send_done(resource);
+-
+-	wl_output_resource =
+-	    wl_resource_find_for_client(&output->resources, client);
++	if (wl_resource_get_version(resource) < 3)
++		zxdg_output_v1_send_done(resource);
+ 	if (wl_output_resource && wl_resource_get_version(wl_output_resource) >= 2) {
+ 		wl_output_send_done(wl_output_resource);
+ 	}
+diff --git a/libswc/xdg_output.h b/libswc/xdg_output.h
+index 2f9d106..0c33dbc 100644
+--- a/libswc/xdg_output.h
++++ b/libswc/xdg_output.h
+@@ -24,6 +24,9 @@
+ #ifndef SWC_XDG_OUTPUT_H
+ #define SWC_XDG_OUTPUT_H
+ 
++struct output;
++void xdg_output_update_geometry(struct output *output);
++
+ struct wl_display;
+ struct wl_global;
+ 
+diff --git a/meson.build b/meson.build
+index 2192784..ab3f35c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -30,6 +30,10 @@ add_project_arguments(cc.get_supported_arguments([
+ requires = [
+   dependency('wayland-server', version: '>=1.6.0'),
+ ]
++if cc.has_function('wl_global_set_withdrawn_listener',
++    prefix: '#include <wayland-server-core.h>', dependencies: requires[0])
++  add_project_arguments('-DHAVE_WL_GLOBAL_WITHDRAWN', language: 'c')
++endif
+ requires_private = [
+   dependency('pixman-1'),
+   dependency('wayland-protocols'),

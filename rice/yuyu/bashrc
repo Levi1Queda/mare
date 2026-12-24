@@ -1,0 +1,8 @@
+if [[ -f ~/.bashrc ]]; then
+	source ~/.bashrc
+fi
+PS1='\[\e[1m\]\W\[\e[0m\] % '
+if [[ ${YUYU_WELCOME:-} == 1 ]]; then
+	unset YUYU_WELCOME
+	puu
+fi

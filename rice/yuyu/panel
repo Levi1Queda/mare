@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+swaybg -i "$YUYU/yusuke.png" -m fill </dev/null &
+if [ "${YUYU_CLOCK:-1}" != 0 ]; then
+	python3 "$YUYU/clock.py" </dev/null &
+fi
+# Preserve the PID that receives Super+B.
+exec "$YUYU/sweetbar"

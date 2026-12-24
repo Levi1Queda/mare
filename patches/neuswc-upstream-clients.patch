@@ -1,0 +1,301 @@
+diff --git a/libswc/layer_shell.c b/libswc/layer_shell.c
+index 194ed01..14bb206 100644
+--- a/libswc/layer_shell.c
++++ b/libswc/layer_shell.c
+@@ -367,6 +367,16 @@ static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
+     .set_exclusive_edge = set_exclusive_edge,
+ };
+ 
++static void
++restore_layer_focus(struct layer_surface *surface)
++{
++	if (!swc.seat || swc.seat->keyboard->focus.view != surface->view)
++		return;
++	keyboard_set_focus(swc.seat->keyboard, NULL);
++	if (swc.manager->restore_focus)
++		swc.manager->restore_focus();
++}
++
+ static void
+ handle_attach(struct view_handler *handler)
+ {
+@@ -385,6 +395,7 @@ handle_attach(struct view_handler *handler)
+ 		}
+ 	} else if (surface->mapped) {
+ 		compositor_view_hide(surface->view);
++		restore_layer_focus(surface);
+ 	}
+ 
+ 	surface->mapped = mapped;
+@@ -420,6 +431,9 @@ handle_surface_commit(struct wl_listener *listener, void *data)
+ 
+ 	if (state_changed) {
+ 		surface->current = surface->pending;
++		if (surface->current.keyboard_interactivity ==
++		    ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE)
++			restore_layer_focus(surface);
+ 		restack_layer(surface);
+ 		update_usable_geometry(surface);
+ 	}
+@@ -484,6 +498,7 @@ destroy_layer_surface(struct wl_resource *resource)
+ 	wl_list_remove(&surface->surface_destroy_listener.link);
+ 	wl_list_remove(&surface->surface_commit_listener.link);
+ 	wl_list_remove(&surface->modifier.link);
++	restore_layer_focus(surface);
+ 	compositor_view_destroy(surface->view);
+ 	if (had_screen) {
+ 		screen_update_usable_geometry(surface->screen);
+diff --git a/libswc/output.c b/libswc/output.c
+index 8abcb24..5f5a543 100644
+--- a/libswc/output.c
++++ b/libswc/output.c
+@@ -65,6 +65,7 @@ bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+ 	}
+ 
+ 	if (version >= 2) {
++		wl_output_send_scale(resource, 1);
+ 		wl_output_send_done(resource);
+ 	}
+ }
+diff --git a/libswc/swc.h b/libswc/swc.h
+index fc0fa9a..d748db4 100644
+--- a/libswc/swc.h
++++ b/libswc/swc.h
+@@ -267,6 +267,9 @@ struct swc_window_handler {
+ 	 * the interactive resize will be honored.
+ 	 */
+ 	void (*resize)(void *data);
++
++	/* Handle committed XDG minima in the manager for tiled/fullscreen windows. */
++	void (*constraints_changed)(void *data);
+ };
+ 
+ struct swc_window {
+@@ -646,6 +649,12 @@ struct swc_manager {
+ 	 * Called when the session gets deactivated.
+ 	 */
+ 	void (*deactivate)(void);
++
++	/* Restore the selected window after a layer relinquishes keyboard focus. */
++	void (*restore_focus)(void);
++
++	/* Handle a client's XDG fullscreen request in the manager's layout. */
++	void (*fullscreen)(struct swc_window *window, bool enabled);
+ };
+ 
+ /**
+diff --git a/libswc/window.c b/libswc/window.c
+index 19a9897..cfdc69b 100644
+--- a/libswc/window.c
++++ b/libswc/window.c
+@@ -314,7 +314,9 @@ swc_window_set_size(struct swc_window *base, uint32_t width, uint32_t height)
+ 	struct window *window = INTERNAL(base);
+ 	struct swc_rectangle *geom = &window->view->base.geometry;
+ 
+-	clamp_window_size(window, &width, &height);
++	/* The tiling policy can cap oversized minima at the output size. */
++	if (window->mode == WINDOW_MODE_STACKED || !window->handler->constraints_changed)
++		clamp_window_size(window, &width, &height);
+ 
+ 	if ((window->configure.pending && width == window->configure.width &&
+ 	     height == window->configure.height) ||
+diff --git a/libswc/xdg_shell.c b/libswc/xdg_shell.c
+index c5d6986..14d2a3c 100644
+--- a/libswc/xdg_shell.c
++++ b/libswc/xdg_shell.c
+@@ -55,6 +55,8 @@ struct xdg_toplevel {
+ 	struct window window;
+ 	struct wl_resource *resource;
+ 	struct wl_array states;
++	struct wl_listener commit;
++	int32_t min_width, min_height, max_width, max_height;
+ 	struct xdg_surface *xdg_surface;
+ };
+ 
+@@ -228,7 +230,9 @@ destroy_toplevel(struct wl_resource *resource)
+ {
+ 	struct xdg_toplevel *toplevel = wl_resource_get_user_data(resource);
+ 
++	wl_list_remove(&toplevel->commit.link);
+ 	window_finalize(&toplevel->window);
++	wl_array_release(&toplevel->states);
+ 	free(toplevel);
+ }
+ 
+@@ -269,7 +273,7 @@ remove_state(struct xdg_toplevel *toplevel, uint32_t state)
+ 	return false;
+ }
+ 
+-static uint32_t
++static void
+ send_configure(struct xdg_toplevel *toplevel, int32_t width, int32_t height)
+ {
+ 	uint32_t serial = wl_display_next_serial(swc.display);
+@@ -281,11 +285,10 @@ send_configure(struct xdg_toplevel *toplevel, int32_t width, int32_t height)
+ 		height = toplevel->window.configure.height;
+ 	}
+ 
++	toplevel->xdg_surface->configure_serial = serial;
+ 	xdg_toplevel_send_configure(toplevel->resource, width, height,
+ 	                            &toplevel->states);
+ 	xdg_surface_send_configure(toplevel->xdg_surface->resource, serial);
+-
+-	return serial;
+ }
+ 
+ static void
+@@ -294,8 +297,7 @@ configure(struct window *window, uint32_t width, uint32_t height)
+ 	struct xdg_toplevel *toplevel = wl_container_of(window, toplevel, window);
+ 
+ 	window->configure.acknowledged = false;
+-	toplevel->xdg_surface->configure_serial =
+-	    send_configure(toplevel, width, height);
++	send_configure(toplevel, width, height);
+ }
+ 
+ static void
+@@ -307,8 +309,8 @@ focus(struct window *window)
+ 
+ 	add_state(toplevel, XDG_TOPLEVEL_STATE_ACTIVATED);
+ 	/* dont send  0x0 on focus change */
+-	send_configure(toplevel, width ? (int32_t)width : -1,
+-	               height ? (int32_t)height : -1);
++	send_configure(toplevel, width && !window->configure.pending ? (int32_t)width : -1,
++	               height && !window->configure.pending ? (int32_t)height : -1);
+ }
+ 
+ static void
+@@ -319,8 +321,8 @@ unfocus(struct window *window)
+ 	uint32_t height = window->view->base.geometry.height;
+ 
+ 	remove_state(toplevel, XDG_TOPLEVEL_STATE_ACTIVATED);
+-	send_configure(toplevel, width ? (int32_t)width : -1,
+-	               height ? (int32_t)height : -1);
++	send_configure(toplevel, width && !window->configure.pending ? (int32_t)width : -1,
++	               height && !window->configure.pending ? (int32_t)height : -1);
+ }
+ 
+ static void
+@@ -428,15 +430,60 @@ resize(struct wl_client *client, struct wl_resource *resource,
+ }
+ 
+ static void
+-set_max_size(struct wl_client *client, struct wl_resource *resource,
+-             int32_t width, int32_t height)
++commit_constraints(struct wl_listener *listener, void *data)
+ {
++	struct xdg_toplevel *top = wl_container_of(listener, top, commit);
++	struct window *w = &top->window;
++
++	wl_list_remove(&listener->link);
++	wl_list_init(&listener->link);
++	if ((top->max_width && top->min_width > top->max_width) ||
++	    (top->max_height && top->min_height > top->max_height)) {
++		wl_resource_post_error(top->resource, XDG_TOPLEVEL_ERROR_INVALID_SIZE,
++		                       "minimum size exceeds maximum");
++		return;
++	}
++	if (w->base.min_width == (uint32_t)top->min_width &&
++	    w->base.min_height == (uint32_t)top->min_height)
++		return;
++	w->base.min_width = top->min_width;
++	w->base.min_height = top->min_height;
++	if (w->handler->constraints_changed)
++		w->handler->constraints_changed(w->handler_data);
++}
++
++static void
++set_constraint(struct wl_resource *resource, int32_t width, int32_t height, bool min)
++{
++	struct xdg_toplevel *top = wl_resource_get_user_data(resource);
++	if (width < 0 || height < 0) {
++		wl_resource_post_error(resource, XDG_TOPLEVEL_ERROR_INVALID_SIZE,
++		                       "negative size constraint");
++		return;
++	}
++	if (min) {
++		top->min_width = width;
++		top->min_height = height;
++	} else {
++		top->max_width = width;
++		top->max_height = height;
++	}
++	if (wl_list_empty(&top->commit.link))
++		wl_signal_add(&top->xdg_surface->surface->signal.commit, &top->commit);
+ }
+ 
+ static void
+ set_min_size(struct wl_client *client, struct wl_resource *resource,
+              int32_t width, int32_t height)
+ {
++	set_constraint(resource, width, height, true);
++}
++
++static void
++set_max_size(struct wl_client *client, struct wl_resource *resource,
++             int32_t width, int32_t height)
++{
++	set_constraint(resource, width, height, false);
+ }
+ 
+ static void
+@@ -449,15 +496,31 @@ unset_maximized(struct wl_client *client, struct wl_resource *resource)
+ {
+ }
+ 
++static void
++request_fullscreen(struct wl_resource *resource, bool enabled)
++{
++	struct xdg_toplevel *toplevel = wl_resource_get_user_data(resource);
++	uint32_t serial = toplevel->xdg_surface->configure_serial;
++
++	if (swc.manager->fullscreen)
++		swc.manager->fullscreen(&toplevel->window.base, enabled);
++
++	/* Even a repeated or declined request requires a configure reply. */
++	if (serial == toplevel->xdg_surface->configure_serial)
++		send_configure(toplevel, -1, -1);
++}
++
+ static void
+ set_fullscreen(struct wl_client *client, struct wl_resource *resource,
+                struct wl_resource *output)
+ {
++	request_fullscreen(resource, true);
+ }
+ 
+ static void
+ unset_fullscreen(struct wl_client *client, struct wl_resource *resource)
+ {
++	request_fullscreen(resource, false);
+ }
+ 
+ static void
+@@ -488,7 +551,7 @@ xdg_toplevel_new(struct wl_client *client, uint32_t version, uint32_t id,
+ {
+ 	struct xdg_toplevel *toplevel;
+ 
+-	toplevel = malloc(sizeof(*toplevel));
++	toplevel = calloc(1, sizeof(*toplevel));
+ 	if (!toplevel) {
+ 		goto error0;
+ 	}
+@@ -505,6 +568,8 @@ xdg_toplevel_new(struct wl_client *client, uint32_t version, uint32_t id,
+ 	                       xdg_surface->surface)) {
+ 		goto error2;
+ 	}
++	wl_list_init(&toplevel->commit.link);
++	toplevel->commit.notify = commit_constraints;
+ 	wl_array_init(&toplevel->states);
+ 	wl_resource_set_implementation(toplevel->resource, &toplevel_impl, toplevel,
+ 	                               &destroy_toplevel);
+@@ -514,8 +579,8 @@ xdg_toplevel_new(struct wl_client *client, uint32_t version, uint32_t id,
+ 
+ error2:
+ 	wl_resource_destroy(toplevel->resource);
+-	free(toplevel);
+ error1:
++	free(toplevel);
+ error0:
+ 	return NULL;
+ }

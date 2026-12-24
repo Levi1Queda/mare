@@ -1,0 +1,164 @@
+diff --git a/meson.build b/meson.build
+index 4de1248..5c6de18 100644
+--- a/meson.build
++++ b/meson.build
+@@ -45,6 +45,7 @@ requires = [
+ ]
+ requires_private = [
+   dependency('freetype2'),
++  dependency('gbm'),
+ ]
+ 
+ libwld_src = files(
+diff --git a/pixman.c b/pixman.c
+index ed7788f..bfcbd52 100644
+--- a/pixman.c
++++ b/pixman.c
+@@ -24,6 +24,8 @@
+ #include "pixman.h"
+ #include "wld-private.h"
+ 
++#include <gbm.h>
++#include <limits.h>
+ #include <string.h>
+ 
+ #define PIXMAN_COLOR(c)                              \
+@@ -43,6 +45,8 @@ struct pixman_renderer {
+ struct pixman_buffer {
+ 	struct buffer base;
+ 	pixman_image_t *image;
++	struct gbm_bo *bo;
++	void *transfer;
+ };
+ 
+ struct pixman_map {
+@@ -100,10 +104,25 @@ new_buffer(pixman_image_t *image)
+ 	                  pixman_image_get_stride(image));
+ 	buffer->base.base.map = pixman_image_get_data(image);
+ 	buffer->image = image;
++	buffer->bo = NULL;
+ 
+ 	return &buffer->base;
+ }
+ 
++EXPORT
++struct wld_buffer *
++wld_pixman_import_gbm(struct gbm_bo *bo)
++{
++	struct pixman_buffer *buffer = calloc(1, sizeof *buffer);
++	if (!buffer)
++		return NULL;
++	buffer_initialize(&buffer->base, &wld_buffer_impl,
++	                  gbm_bo_get_width(bo), gbm_bo_get_height(bo),
++	                  gbm_bo_get_format(bo), gbm_bo_get_stride(bo));
++	buffer->bo = bo;
++	return &buffer->base.base;
++}
++
+ struct buffer *
+ context_create_buffer(struct wld_context *context,
+                       uint32_t width, uint32_t height,
+@@ -169,6 +188,9 @@ context_destroy(struct wld_context *context)
+ uint32_t
+ renderer_capabilities(struct wld_renderer *renderer, struct buffer *buffer)
+ {
++	if (buffer->base.impl == &wld_buffer_impl && pixman_buffer(&buffer->base)->bo)
++		return WLD_CAPABILITY_READ;
++
+ 	/* The pixman renderer can read and write to any buffer using it's map
+ 	 * implementation. */
+ 	return WLD_CAPABILITY_READ | WLD_CAPABILITY_WRITE;
+@@ -209,7 +231,8 @@ map_destroy(struct wld_destructor *destructor)
+ static pixman_image_t *
+ pixman_image(struct buffer *buffer)
+ {
+-	if (buffer->base.impl == &wld_buffer_impl)
++	bool native = buffer->base.impl == &wld_buffer_impl;
++	if (native && pixman_buffer(&buffer->base)->image)
+ 		return pixman_image_ref(pixman_buffer(&buffer->base)->image);
+ 
+ 	union wld_object object;
+@@ -230,6 +253,13 @@ pixman_image(struct buffer *buffer)
+ 	if (!image)
+ 		goto error1;
+ 
++	/* A GBM read mapping can be a staging copy. Retaining it across
++	 * wl_buffer.release would display stale frames on buffer reuse. */
++	if (native) {
++		pixman_image_set_destroy_function(image, &destroy_image, buffer);
++		return image;
++	}
++
+ 	if (!(map = malloc(sizeof *map)))
+ 		goto error2;
+ 
+@@ -255,6 +285,8 @@ renderer_set_target(struct wld_renderer *base, struct buffer *buffer)
+ {
+ 	struct pixman_renderer *renderer = pixman_renderer(base);
+ 
++	if (buffer && !(renderer_capabilities(base, buffer) & WLD_CAPABILITY_WRITE))
++		return false;
+ 	if (renderer->target)
+ 		pixman_image_unref(renderer->target);
+ 
+@@ -491,12 +523,34 @@ renderer_destroy(struct wld_renderer *base)
+ bool
+ buffer_map(struct buffer *buffer)
+ {
++	struct pixman_buffer *p = pixman_buffer(&buffer->base);
++	if (!p->bo)
++		return true;
++
++	/* Let the driver synchronize and stage GPU writes in CPU-readable
++	 * memory. The transfer pitch can differ from the DMA-BUF pitch. */
++	uint32_t pitch;
++	p->transfer = NULL;
++	buffer->base.map = gbm_bo_map(p->bo, 0, 0, buffer->base.width, buffer->base.height,
++	                              GBM_BO_TRANSFER_READ, &pitch, &p->transfer);
++	if (!buffer->base.map)
++		return false;
++	if (pitch > INT_MAX || pitch % 4 || pitch / 4 < buffer->base.width) {
++		buffer_unmap(buffer);
++		return false;
++	}
++	buffer->base.pitch = pitch;
+ 	return true;
+ }
+ 
+ bool
+ buffer_unmap(struct buffer *buffer)
+ {
++	struct pixman_buffer *p = pixman_buffer(&buffer->base);
++	if (p->bo) {
++		gbm_bo_unmap(p->bo, p->transfer);
++		buffer->base.map = NULL;
++	}
+ 	return true;
+ }
+ 
+@@ -505,6 +559,9 @@ buffer_destroy(struct buffer *base)
+ {
+ 	struct pixman_buffer *buffer = pixman_buffer(&base->base);
+ 
+-	pixman_image_unref(buffer->image);
++	if (buffer->bo)
++		gbm_bo_destroy(buffer->bo);
++	else
++		pixman_image_unref(buffer->image);
+ 	free(buffer);
+ }
+diff --git a/pixman.h b/pixman.h
+index d3723ef..daad6ea 100644
+--- a/pixman.h
++++ b/pixman.h
+@@ -34,6 +34,10 @@ enum wld_pixman_object_type {
+ 
+ extern struct wld_context *wld_pixman_context;
+ 
++/* Takes ownership of the BO on success. Only for read-only X/ARGB8888 sources. */
++struct gbm_bo;
++struct wld_buffer *wld_pixman_import_gbm(struct gbm_bo *bo);
++
+ static inline struct wld_context *
+ wld_pixman_create_context()
+ {

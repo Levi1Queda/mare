@@ -1,0 +1,225 @@
+<img align="right" src="assets/icon.png" width="64" alt="">
+
+# Maré 0.3.0-dev
+
+A scrolling Wayland compositor for Linux. Open two windows and each gets
+half the screen. Open a third and the viewport slides to bring it into
+view. The first two keep their widths.
+
+![The Ondas profile in Maré with two Foot terminals and sweetbar](assets/desktop.png)
+
+The default layout has one-pixel borders, no gaps and no animation.
+The bundled [sweetbar](vendor/sweetbar/) is optional. It shows workspaces
+and the focused column.
+
+[Ondas](rice/ondas/) pairs a three-color, dithered ocean photo with bitmap
+type, a compact sweetbar capsule and asymmetric window placement.
+[Yu Yu Hakusho](rice/yuyu/) is an optional desktop profile with a manga
+wallpaper, a pixel font, an analog clock and matching Foot and Fuzzel themes.
+
+> **Early development.** Native Wayland clients only. Xwayland is disabled.
+> Start from a local TTY or a login manager. The in-memory test backend
+> does not exercise physical display modes or seat switching. Display hotplug
+> is experimental on the default fork and still needs hardware validation.
+
+## Build
+
+You need Git, GNU Make, GNU tar, a C23-capable compiler, Meson 1.8 or later,
+Ninja, `pkg-config`, `wayland-scanner` and `wayland-protocols` with
+`ext-workspace-v1`. Install the development files for these packages.
+
+| Component | pkg-config packages |
+| --- | --- |
+| Display and input | `wayland-server`, `xkbcommon`, `libinput`, `libudev`, `libdrm`, `libseat` |
+| Rendering | `gbm`, `pixman-1`, `fontconfig`, `freetype2` |
+
+```sh
+git clone https://github.com/Levi1Queda/mare.git
+cd mare
+make
+```
+
+By default Maré uses the [maintained fork of neuSWC](https://github.com/Levi1Queda/neuswc).
+To build with [upstream neuswc](https://git.sr.ht/~shrub900/neuswc) instead,
+pass `NEUSWC=upstream` to Make, including when installing or testing.
+
+```sh
+make NEUSWC=upstream
+make NEUSWC=upstream install PREFIX="$HOME/.local"
+make                         # Switch back to the fork
+```
+
+Make caches each variant separately and points `build/mare` at the
+selected executable. You can switch without cleaning. Both builds share
+[neuwld](https://git.sr.ht/~shrub900/neuwld) and link the selected libraries
+statically. Make looks for the pinned sources in the `make dist` archive, then
+in sibling Git checkouts, then fetches the required commits into `build/`.
+
+Both variants support click-to-focus, tiling, floating windows, dragging,
+workspaces, client fullscreen requests, the Super+F shortcut, XDG minimum
+sizes and keyboard focus restoration when a layer surface closes. The
+[upstream client patch](patches/neuswc-upstream-clients.patch) also announces
+output scale for layer-shell clients such as Fuzzel. The fork supports
+three-finger swipes. With upstream, clients should bind `wl_output` before
+the workspace manager to receive output associations. Subsurface stacking
+follows the selected library.
+
+Both builds apply a [clipping patch](patches/neuswc-clip.patch). When you
+resize or center a column, its neighbors stay visible up to the edge of
+their display. The portions beyond that edge cannot cover windows or
+receive clicks on the next display.
+
+## Graphics acceleration
+
+On both DRM builds, Maré advertises [Linux DMA-BUF v4](https://wayland.app/protocols/linux-dmabuf-v1)
+for single-plane, linear XRGB8888 and ARGB8888 buffers. This lets Wayland
+clients such as Firefox use the display GPU for rendering and, when the
+driver and codec support it, hardware video decoding. The final composition
+still uses Pixman. The [neuwld patch](patches/neuwld-dmabuf.patch) uses GBM
+to read each new frame, including when a client reuses a buffer.
+
+Install the GBM development package (`mesa-libgbm-devel` on Fedora).
+If the render node or the required formats are unavailable, clients can
+still use shared memory. To compare the two paths, start a session with
+`MARE_DISABLE_DMABUF=1 ./build/mare`. In Firefox, open `about:support`
+and check **Compositing**, the active GPU and the video decoding status.
+Restart the session after replacing the compositor executable.
+
+## Connecting and disconnecting displays
+
+The default build applies a [local patch](patches/neuswc-hotplug.patch) to
+the pinned fork. It listens for DRM hotplug events through udev and checks
+the preferred modes again when the session becomes active. When a connector
+query is inconclusive, the fork keeps the existing display and retries up to
+four times at 250 ms intervals. If the kernel rejects a mode change, it
+tries to restore the previous configuration before updating the layout.
+Upstream keeps the outputs it found at startup.
+
+When a display disappears, Maré appends its windows to the same numbered
+workspaces on the focused display, or the first remaining display if the
+focused one was removed. The destination keeps its active workspace. If both
+displays were showing that workspace, focus follows the active window.
+Floating windows are fitted to the available space and drags are cancelled.
+
+When the last display disappears, Maré keeps the workspaces in memory
+until a display returns. Adding another display gives it empty workspaces.
+Windows already moved to a surviving display stay there.
+
+## Try a session
+
+Use a local TTY as your regular user with a valid `XDG_RUNTIME_DIR` and
+seat access through logind or seatd. Install **Foot** and **Fuzzel** for the
+default terminal and launcher shortcuts. The compiled keyboard layout is
+Brazilian Portuguese with the ThinkPad variant. For a US keyboard, run
+
+```sh
+XKB_DEFAULT_LAYOUT=us XKB_DEFAULT_VARIANT= ./build/mare foot
+```
+
+The optional command after `mare` runs once at startup. Press
+**Super+Shift+E** to exit. Build the bundled sweetbar with the
+`wayland-client` and `wayland-cursor` development files.
+
+```sh
+make -C vendor/sweetbar
+PATH="$PWD/vendor/sweetbar/build:$PATH" ./build/mare
+```
+
+Maré looks for `sweetbar` on `PATH`. Set `SWEETBAR` to a different executable
+or use `SWEETBAR= ./build/mare` to start without a bar. Custom bars can read
+the focused column from `MARE_COLUMNS` and send navigation signals to
+`MARE_PID`.
+
+## Controls
+
+| Shortcut | Action |
+| --- | --- |
+| Super + Enter / D | Open Foot / Fuzzel |
+| Super + H / L or ← / → | Focus the previous / next column |
+| Super + Shift + H / L or ← / → | Move the focused column left / right |
+| Super + Home / End | Focus the first / last column (add Shift to move it) |
+| Super + C | Center the focused column or floating window |
+| Super + Tab | Return to the previous workspace on this output |
+| Super + Ctrl + 1–9 | Send the focused window without following it |
+| Super + Page Up / Page Down | Cycle outputs in registration order (add Shift to move the column and follow it) |
+| Super + R | Cycle widths through ½, ⅔, full and ⅓ of the usable width |
+| Super + M | Maximize or restore, keeping the border and bar visible |
+| Super + Space | Float the window or return it to the strip |
+| Super + Ctrl + ← / → | Shrink / grow the width by 24 pixels |
+| Super + Ctrl + ↑ / ↓ | Shrink / grow a floating window’s height by 24 pixels |
+| Super + left drag | Move a floating window |
+| Super + right drag | Resize a column horizontally or a floating window in both directions |
+| Super + F | Toggle fullscreen within the usable area |
+| Super + 1–9 or ↑ / ↓ | Switch to a numbered or adjacent workspace |
+| Add Shift to a workspace shortcut | Move the focused window and follow it |
+| Super + B | Toggle sweetbar and its reserved space |
+| Super + Q | Close the focused window |
+| Super + Shift + E | End the session |
+
+Floating windows stay in place as the strip scrolls underneath. They keep
+their last floating size and position when you toggle back and forth.
+Maximizing uses the available area without requesting fullscreen from the
+client. Press **Super+M** again to restore the previous layout.
+
+You can also click to focus, hold Super and scroll to step through columns,
+or, with the fork, swipe with three fingers horizontally for columns and vertically for
+workspaces. Edit [config/input.h](config/input.h) for shortcuts and programs
+or [config/layout.h](config/layout.h) for widths, borders and spacing.
+Rebuild and restart to apply changes.
+
+## Install
+
+```sh
+make install PREFIX="$HOME/.local"
+"$HOME/.local/bin/mare" -v
+```
+
+Add `$HOME/.local/bin` to your session's `PATH`. This installs the `mare`
+executable and license notices. To use a login manager, configure it to
+run the installed executable. Use `make -C vendor/sweetbar install
+PREFIX="$HOME/.local"` to install the bar. To remove Maré, run
+`make uninstall PREFIX="$HOME/.local"` with the same prefix.
+
+## Verify and package
+
+- `make check` verifies the version and checks device cleanup with a
+  simulated seat. On the fork it also tests DRM connector enumeration,
+  delayed detection, rollback after failed mode changes and late page flips
+  with simulated hardware. It checks that each display can repaint while
+  the other waits for a page flip.
+- `make check-ui` runs the in-memory tests with one and two simulated
+  monitors. A separate Wayland client and server test checks DMA-BUF
+  feedback, import failures and buffer reuse with a simulated GBM driver.
+  The layout tests check that scrolling preserves column widths and that focus
+  follows the right window after closing one mid-drag or moving the last
+  window out of a workspace. It compares displayed pixels, screen captures
+  and click targets on both displays after centering and resizing columns.
+  Both variants check client-requested fullscreen, XDG minimum sizes,
+  output scale and keyboard focus after closing a layer. Ten simulated
+  reconnects check window order, keyboard focus, fullscreen geometry,
+  workspace events and the bar FIFO. The fork also checks mode changes
+  in place and removal with three outputs. For hotplug, upstream drives
+  the compositor callbacks on fixed outputs.
+  These tests require Bash, Foot, the development files for
+  `wayland-client` and the default bindings and layout.
+- `make check-both` runs `check` and `check-ui` against upstream and the
+  fork, leaving the fork selected.
+- `make check-sanitize` repeats both suites with AddressSanitizer and
+  UndefinedBehaviorSanitizer. Install the compiler's sanitizer runtimes
+  (on Fedora, `libasan` and `libubsan`). Only Maré and its test code are
+  instrumented. The separate `-san` binaries share the normal libraries.
+  [Known upstream leaks](tests/upstream.supp) are counted in the test log
+  and suppressed only for upstream UI tests. The fork runs without suppressions.
+- `make bench` uses the same setup with ten terminals. It reports compositor
+  RSS and CPU time per focus switch over 1,000 switches between the last two
+  visible windows. This excludes frame presentation and client CPU time.
+  Compare several runs on the same machine.
+- `make dist` builds `build/mare.tar.gz` with sources for both variants
+  for offline builds, plus the desktop profiles and sweetbar source. The
+  system build dependencies are still required.
+- `make clean` clears build output and downloaded sources.
+
+## License
+
+Maré is available under the [MIT license](LICENSE).
+Bundled dependencies and desktop assets retain their license notices.

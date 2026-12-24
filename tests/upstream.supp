@@ -1,0 +1,6 @@
+# neuSWC 0a80f1f8 only. The fork releases these allocations on teardown.
+leak:^create_buffer$
+leak:^new_buffer$
+leak:^set_mode$
+leak:^schedule_updates$
+leak:^pointer_handle_button$

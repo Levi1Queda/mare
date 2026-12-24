@@ -1,0 +1,35 @@
+name: Check Maré
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 15
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          dnf -y install gcc make git-core tar gzip meson ninja-build pkgconf-pkg-config \
+            wayland-devel wayland-protocols-devel libxkbcommon-devel libinput-devel \
+            systemd-devel libdrm-devel mesa-libgbm-devel libseat-devel pixman-devel fontconfig-devel \
+            freetype-devel xkeyboard-config foot adwaita-mono-fonts libasan libubsan
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test both neuSWC builds
+        shell: bash
+        run: |
+          set -o pipefail
+          git rev-parse HEAD > revision.log
+          rpm -qa | sort > packages.log
+          make check-both 2>&1 | tee check.log
+          ./build/mare -v | tee version.log
+          make check-sanitize 2>&1 | tee sanitize.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mare-check
+          path: '*.log'

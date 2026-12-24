@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$ONDAS_FOOT" --config="$ONDAS/foot.ini" "$@"

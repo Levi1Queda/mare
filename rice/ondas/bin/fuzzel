@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$ONDAS_FUZZEL" --config="$ONDAS/fuzzel.ini" "$@"

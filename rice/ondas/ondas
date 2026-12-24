@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+ONDAS=$(dirname "$(realpath "$0")")
+case ${1:-} in -v|-h) exec "$ONDAS/mare" "$@" ;; esac
+
+# Resolve installed programs before adding the profile wrappers to PATH.
+ONDAS_FOOT=${ONDAS_FOOT:-$(PATH=/usr/local/bin:/usr/bin:/bin command -v foot || :)}
+ONDAS_FUZZEL=${ONDAS_FUZZEL:-$(PATH=/usr/local/bin:/usr/bin:/bin command -v fuzzel || :)}
+: "${ONDAS_FOOT:?ondas requires Foot}" "${ONDAS_FUZZEL:?ondas requires Fuzzel}"
+command -v swaybg >/dev/null || { echo "ondas: swaybg is required" >&2; exit 1; }
+export FONTCONFIG_FILE="$ONDAS/fonts.conf"
+if [ "${1:-}" = --check ]; then
+	"$ONDAS_FOOT" --check-config --config="$ONDAS/foot.ini"
+	"$ONDAS_FUZZEL" --check-config --config="$ONDAS/fuzzel.ini"
+	exit
+fi
+export ONDAS ONDAS_FOOT ONDAS_FUZZEL
+export PATH="$ONDAS/bin:$PATH"
+export SWEETBAR="$ONDAS/panel"
+export GTK_THEME=Adwaita:dark
+if [ "$#" -eq 0 ]; then
+	set -- foot
+fi
+exec "$ONDAS/mare" "$@"
