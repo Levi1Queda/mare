@@ -18,8 +18,6 @@ and the focused column.
 
 [Ondas](rice/ondas/) pairs a three-color, dithered ocean photo with bitmap
 type, a compact marebar capsule and asymmetric window placement.
-[Yu Yu Hakusho](rice/yuyu/) is an optional desktop profile with a manga
-wallpaper, a pixel font, an analog clock and matching Foot and Fuzzel themes.
 
 > **Early development.** Native Wayland clients only. Xwayland is disabled.
 > Start from a local TTY or a login manager. The in-memory test backend

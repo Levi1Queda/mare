@@ -1,7 +1,0 @@
-#!/bin/sh
-set -eu
-SHELL=${SHELL:-/bin/bash}
-if [ "$#" -eq 0 ] && [ "${SHELL##*/}" = bash ]; then
-	set -- "$SHELL" --rcfile "$YUYU/bashrc" -i
-fi
-exec "$YUYU_FOOT" --config="$YUYU/foot.ini" "$@"

@@ -46,7 +46,7 @@ BAR_DIST = vendor/marebar/.gitignore vendor/marebar/Makefile vendor/marebar/LICE
 DIST = .gitattributes .gitignore Makefile README.md ROADMAP.md LICENSE patches/neuswc-hotplug.patch $(CLIP_PATCH) $(UPSTREAM_PATCH) $(WLD_PATCH) $(SRC) src/seat.c $(HEADERS) \
        assets/icon.png assets/icon.svg assets/scrolling.gif tests/headless.c tests/bar.c tests/drm.c tests/layer.c tests/panel.c \
        tests/popup.c tests/seat.c tests/dmabuf.c tests/features.sh tests/upstream.supp \
-       rice/ondas rice/yuyu $(BAR_DIST)
+       rice/ondas $(BAR_DIST)
 
 # Keep instrumented binaries separate, even when both builds share the libraries.
 ifeq ($(SANITIZE),1)

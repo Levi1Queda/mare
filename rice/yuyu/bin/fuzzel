@@ -1,3 +1,0 @@
-#!/bin/sh
-set -eu
-exec "$YUYU_FUZZEL" --config="$YUYU/fuzzel.ini" "$@"
