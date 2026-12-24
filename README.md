@@ -2,7 +2,7 @@
 
 # Maré 0.3.0-dev.1
 
-A scrolling Wayland compositor for Linux. Open two windows and each gets
+A scrolling Wayland compositor for Linux and FreeBSD. Open two windows and each gets
 half the screen. Open a third and the viewport slides to bring it into
 view. The first two keep their widths.
 
