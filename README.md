@@ -221,6 +221,10 @@ PREFIX="$HOME/.local"` to install the bar. To remove Maré, run
   system build dependencies are still required.
 - `make clean` clears build output and downloaded sources.
 
+## See also
+
+- [Wpet](https://levi1queda.github.io/Wpet/) — a pixel desktop cat for Wayland, built in Blood with [blood-wayland](https://levi1queda.github.io/blood-wayland/) and tested on Maré.
+
 ## License
 
 Maré is available under the [MIT license](LICENSE).
