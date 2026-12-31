@@ -1,9 +1,10 @@
-VERSION = 0.3.0-dev.1
+VERSION = 0.4.0
 PREFIX = /usr/local
 CC = cc
 CFLAGS = -O2 -std=c11 -Wall -Wextra -Wpedantic
 BINDIR = $(DESTDIR)$(PREFIX)/bin
 LICENSES = $(DESTDIR)$(PREFIX)/share/licenses/mare
+SESSIONDIR = $(DESTDIR)$(PREFIX)/share/wayland-sessions
 
 NEUSWC ?= fork
 SWC_fork = be42f7a91b26758b483c803f9a66cc9639b661a2
@@ -43,7 +44,7 @@ SOURCES = $(SRC) build/ext-workspace.c
 COMMON = $(SOURCES) $(HEADERS) Makefile build/ext-workspace-server.h build/dmabuf-server.h
 BAR_DIST = vendor/marebar/.gitignore vendor/marebar/Makefile vendor/marebar/LICENSE \
            vendor/marebar/config.def.h vendor/marebar/src vendor/marebar/protocol
-DIST = .gitattributes .gitignore Makefile README.md ROADMAP.md LICENSE patches/neuswc-hotplug.patch $(CLIP_PATCH) $(UPSTREAM_PATCH) $(WLD_PATCH) $(SRC) src/seat.c $(HEADERS) \
+DIST = .gitattributes .gitignore Makefile README.md LICENSE mare.desktop patches/neuswc-hotplug.patch $(CLIP_PATCH) $(UPSTREAM_PATCH) $(WLD_PATCH) $(SRC) src/seat.c $(HEADERS) \
        assets/icon.png assets/icon.svg assets/scrolling.gif tests/headless.c tests/bar.c tests/drm.c tests/layer.c tests/panel.c \
        tests/popup.c tests/seat.c tests/dmabuf.c tests/features.sh tests/upstream.supp \
        rice/ondas $(BAR_DIST)
@@ -194,6 +195,8 @@ check-ui: $(HEADLESS) build/test-bar$(suffix) $(TEST_LAYER) $(TEST_PANEL) $(TEST
 	bash tests/features.sh clip
 	bash tests/features.sh popup
 	bash tests/features.sh clients
+	bash tests/features.sh resume
+	bash tests/features.sh session
 	bash tests/features.sh hotplug
 ifeq ($(NEUSWC),fork)
 	bash tests/features.sh focus-hotplug
@@ -211,7 +214,7 @@ check-sanitize:
 bench: $(HEADLESS)
 	bash tests/features.sh bench
 
-$(TEST_SEAT): tests/seat.c src/seat.c Makefile $(SWCDIR)/swc-$(SWC)
+$(TEST_SEAT): tests/seat.c src/seat.c src/mare.h Makefile $(SWCDIR)/swc-$(SWC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(INCS) $(SEAT_FLAGS) -DENABLE_DRM \
 		-o $@ tests/seat.c src/seat.c $(LDFLAGS) $(shell pkg-config --cflags --libs wayland-server libseat)
 
@@ -229,12 +232,14 @@ check: all $(TEST_SEAT) $(TEST_DRM)
 
 install: $(MARE)
 	install -Dm755 $< "$(BINDIR)/mare"
+	install -Dm644 mare.desktop "$(SESSIONDIR)/mare.desktop"
 	install -Dm644 LICENSE "$(LICENSES)/LICENSE"
 	install -Dm644 $(SWCDIR)/neuswc/LICENSE "$(LICENSES)/neuswc"
 	install -Dm644 $(DEPS)/neuwld/COPYING "$(LICENSES)/neuwld"
 
 uninstall:
-	rm -f "$(BINDIR)/mare" "$(LICENSES)/LICENSE" "$(LICENSES)/neuswc" "$(LICENSES)/neuwld"
+	rm -f "$(BINDIR)/mare" "$(SESSIONDIR)/mare.desktop" \
+		"$(LICENSES)/LICENSE" "$(LICENSES)/neuswc" "$(LICENSES)/neuwld"
 
 dist: $(DIST) $(ARCHIVES)
 	tar --transform='s,^,mare/,' --owner=0 --group=0 --numeric-owner \

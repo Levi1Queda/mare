@@ -26,6 +26,7 @@ static struct wl_event_source *drag_timer;
 static enum { DragNone, DragMove, DragResize } drag_kind;
 static wl_fixed_t drag_x, drag_y;
 static bool drag_pending, bar_waiting_for_output;
+static struct { uint32_t time; int delta; } wheel[2];
 
 /* Coalesce motion bursts, leaving the timer disarmed at rest. */
 static bool
@@ -109,7 +110,7 @@ key(void *data, uint32_t time, uint32_t sym, uint32_t state)
 	switch (k->action) {
 	case Terminal: launch(terminal); break;
 	case Menu: launch(menu); break;
-	case Bar: toggle_bar(); break;
+	case Bar: toggle_bar(wl_display_get_event_loop(display)); break;
 	case Focus: step(k->arg, false); break;
 	case Move: step(k->arg, true); break;
 	case Workspace: case MoveToWorkspace:
@@ -143,19 +144,26 @@ key(void *data, uint32_t time, uint32_t sym, uint32_t state)
 static void
 scroll(void *data, uint32_t time, uint32_t axis, int32_t delta)
 {
-	static uint32_t last[2];
-	static int accumulated[2];
 	int i = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
 	(void)data;
-	if (!delta || time - last[i] > 250 || (delta < 0) != (accumulated[i] < 0))
-		accumulated[i] = 0;
-	last[i] = time;
-	accumulated[i] += delta;
-	if (accumulated[i] >= 120 || accumulated[i] <= -120) {
-		step(accumulated[i] > 0 ? +1 : -1, false);
-		accumulated[i] %= 120;
-		accumulated[!i] = 0;
+	if (!delta || time - wheel[i].time > 250 || (delta < 0) != (wheel[i].delta < 0))
+		wheel[i].delta = 0;
+	wheel[i].time = time;
+	wheel[i].delta += delta;
+	if (wheel[i].delta >= 120 || wheel[i].delta <= -120) {
+		step(wheel[i].delta > 0 ? +1 : -1, false);
+		wheel[i].delta %= 120;
+		wheel[!i].delta = 0;
 	}
+}
+
+static void
+deactivate(void)
+{
+	cancel_drag();
+	cancel_swipe();
+	memset(wheel, 0, sizeof wheel);
+	compat_release_buttons();
 }
 
 static void
@@ -195,6 +203,7 @@ main(int argc, char **argv)
 	static struct pointer_handler motion = { .motion = pointer_motion };
 	static const struct swc_manager manager = {
 		.new_screen = handle_new_screen, .new_window = new_window, .new_device = new_device,
+		.deactivate = deactivate,
 	};
 	const int signals[] = { SIGCHLD, SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
 	struct wl_event_source *sources[LEN(signals)] = {0};
@@ -278,6 +287,10 @@ main(int argc, char **argv)
 	wl_display_run(display);
 	stop_bar();
 	status = EXIT_SUCCESS;
+#ifdef ENABLE_DRM
+	if (seat_failed())
+		status = EXIT_FAILURE;
+#endif
 done:
 	wl_display_destroy_clients(display);
 	wl_list_remove(&motion.link);

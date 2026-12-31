@@ -13,10 +13,24 @@ esac
 export MAREBAR=
 runtime=$(mktemp -d /tmp/mare.XXXXXXXX)
 export XDG_RUNTIME_DIR="$runtime"
-if [[ ${1:-} == hotplug || ${1:-} == cold-bar ]]; then
+session_env=()
+program=()
+if [[ ${1:-} == hotplug || ${1:-} == cold-bar || ${1:-} == session ]]; then
     export MAREBAR="${TEST_BAR:-build/test-bar}"
     mkfifo "$runtime/queries" "$runtime/replies"
     exec 7<>"$runtime/queries" 8<>"$runtime/replies"
+fi
+if [[ ${1:-} == session ]]; then
+    export MARE_TEST_BAR="$(realpath "$MAREBAR")"
+    export MAREBAR="$runtime/bar"
+    cat >"$MAREBAR" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$$" > "$XDG_RUNTIME_DIR/bar.pid"
+exec "$MARE_TEST_BAR"
+EOF
+    chmod +x "$MAREBAR"
+    session_env=("PATH=$runtime")
+    program=("$runtime/missing-client")
 fi
 pids=()
 cleanup() {
@@ -29,7 +43,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-coproc SWC { exec "${HEADLESS:-./build/headless}" 2>"$runtime/log"; }
+coproc SWC { exec env "${session_env[@]}" "${HEADLESS:-./build/headless}" "${program[@]}" 2>"$runtime/log"; }
 server=$SWC_PID
 pids+=("$server")
 for _ in {1..60}; do
@@ -104,6 +118,42 @@ finish_bar() {
     [[ $reply == done ]]
 }
 
+if [[ ${1:-} == session ]]; then
+    fifo="$runtime/mare-$server.fifo"
+    bar '1 0 0 0'
+    first_bar=$(<"$runtime/bar.pid")
+    kill -KILL "$first_bar"
+    for _ in {1..40}; do
+        [[ ! -e $fifo ]] && break
+        sleep .05
+    done
+    [[ ! -e $fifo ]]
+    window "$red" first
+    expect_reply k first
+    send nM2
+    expect_reply k none
+    send 1
+    expect_reply k first
+    send G
+    bar '1 0 1 1'
+    [[ $(<"$runtime/bar.pid") != "$first_bar" && -p $fifo ]]
+    window "$green" second
+    expect_reply k second
+    send '['
+    bar '1 0 1 2'
+    # B changes focus repeatedly in one dispatch, ending on the second tile.
+    send B
+    read -r -t 2 focus_timing <&"${SWC[0]}"
+    bar '1 0 2 2'
+    for program_name in "$runtime/missing-client" foot fuzzel; do
+        grep -Fq "$program_name: " "$runtime/log"
+    done
+    kill -TERM "$server"
+    wait "$server"
+    [[ ! -e $fifo && ! -e $runtime/$WAYLAND_DISPLAY && ! -e $runtime/$WAYLAND_DISPLAY.lock ]]
+    echo "OK — falhas de clientes, recuperação da barra e saída por SIGTERM"
+    exit
+fi
 if [[ ${1:-} == popup ]]; then
     "${TEST_POPUP:-build/test-popup}" &
     pids+=("$!")
@@ -443,6 +493,26 @@ read -r -t 2 edge <&"${SWC[0]}"
 [[ $edge == "005577 $red $red $red" ]]
 window "$green"
 expect "$red" "$green"
+if [[ ${1:-} == resume ]]; then
+    [[ ! -e $runtime/mare-$server.fifo ]]
+    # Switch away during a drag. The real button release may go to another VT.
+    send r
+    strip '0 480 400*'
+    send L
+    read -r -t 2 held <&"${SWC[0]}"
+    if [[ $held != '0 0' ]]; then
+        echo "Expected zero buttons and modifiers after returning to the seat, got [$held]" >&2
+        exit 1
+    fi
+    send arR
+    strip '0 480 320*'
+    send lj
+    strip '0 504* 320'
+    expect "$red" "$green"
+    finish
+    echo "OK — foco, arrasto e atalhos após retornar ao seat"
+    exit
+fi
 if [[ ${1:-} == strip ]]; then
     # Viewport offset followed by column widths. * marks keyboard focus.
     for width in 480 504; do

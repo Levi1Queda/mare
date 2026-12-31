@@ -45,6 +45,9 @@ struct monitor {
 };
 
 void cancel_drag(void);
+#ifdef ENABLE_DRM
+bool seat_failed(void);
+#endif
 
 /* dmabuf.c */
 bool dmabuf_init(struct wl_display *display, const char *render_node);
@@ -69,13 +72,14 @@ void toggle_floating(void);
 void move_floating(int dx, int dy);
 void adjust_size(int dx, int dy);
 void swipe(struct libinput_event *event);
+void cancel_swipe(void);
 void switch_workspace(struct monitor *m, int index, bool move);
 
 /* clients.c */
 pid_t launch(char **args);
 void start_bar(struct wl_event_loop *loop);
 void stop_bar(void);
-void toggle_bar(void);
+void toggle_bar(struct wl_event_loop *loop);
 void reap_children(void);
 void report_columns(int index, int total);
 

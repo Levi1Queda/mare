@@ -70,10 +70,10 @@ struct bar {
 	struct zwlr_layer_surface_v1 *layer;
 	struct wl_surface *surface;
 	struct output *output;
-	struct buffer buffers[2];
+	struct buffer buffers[2], *last_buffer;
 	uint32_t name;
 	int width, pointer, count;
-	bool dirty, closed;
+	bool dirty, input_dirty, closed;
 	struct hit hits[MaxItems];
 };
 

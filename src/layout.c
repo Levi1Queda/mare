@@ -175,6 +175,15 @@ reveal(struct column *c, int offset)
 }
 
 static void
+stop_animation(struct monitor *m)
+{
+	if (!m->animating)
+		return;
+	wl_event_source_timer_update(m->timer, 0);
+	m->animating = false;
+}
+
+static void
 slide(struct strip *s, int target)
 {
 	struct monitor *m = s->monitor;
@@ -185,13 +194,13 @@ slide(struct strip *s, int target)
 	if (animate) {
 		s->from = s->offset;
 		s->start = now();
-		wl_event_source_timer_update(m->timer, 1);
-	} else {
-		if (m->animating)
-			wl_event_source_timer_update(m->timer, 0);
-		s->offset = target;
+		if (wl_event_source_timer_update(m->timer, 1) == 0) {
+			m->animating = true;
+			return;
+		}
 	}
-	m->animating = animate;
+	stop_animation(m);
+	s->offset = target;
 }
 
 /* Respect client minimums and explicit column sizing before using a preset. */
@@ -260,7 +269,7 @@ arrange(struct strip *s)
 	int width = m->screen->usable_geometry.width;
 	int height = m->screen->usable_geometry.height;
 	int border = style.border + style.outer;
-	bool placed = use_placements(s, width, height, border);
+	bool placed = style.count && use_placements(s, width, height, border);
 	int x = style.gap, target = placed ? 0 : s->target;
 	int index = 0, total = 0;
 
@@ -370,23 +379,6 @@ select_column(struct strip *s, struct column *c)
 }
 
 void
-click(struct swc_window *window)
-{
-	struct monitor *m;
-	struct column *c;
-	wl_list_for_each(m, &monitors, link) {
-		struct strip *s = &m->spaces[m->active];
-		wl_list_for_each(c, &s->columns, link)
-			if (c->window == window) {
-				if (!c->floating)
-					raise_floats(s);
-				select_column(s, c);
-				return;
-			}
-	}
-}
-
-void
 fullscreen(struct swc_window *window, bool on)
 {
 	if (!current || !current->focus || current->focus->window != window || current->fullscreen == on)
@@ -477,9 +469,7 @@ switch_workspace(struct monitor *m, int index, bool move)
 		return;
 
 	struct strip *dest = &m->spaces[index];
-	if (m->animating)
-		wl_event_source_timer_update(m->timer, 0);
-	m->animating = false;
+	stop_animation(m);
 	old->offset = old->target;
 	if (move)
 		transfer(old, dest);
@@ -530,15 +520,16 @@ create_monitor(void)
 	return m;
 }
 
+static const struct swc_window_handler column_handler = {
+	.destroy = destroy_column,
+#ifdef HAVE_SWC_CONSTRAINTS
+	.constraints_changed = constraints_changed,
+#endif
+};
+
 void
 new_window(struct swc_window *window)
 {
-	static const struct swc_window_handler handler = {
-		.destroy = destroy_column,
-#ifdef HAVE_SWC_CONSTRAINTS
-		.constraints_changed = constraints_changed,
-#endif
-	};
 	if (!current && !parked)
 		parked = create_monitor();
 	struct strip *s = current ? current : &parked->spaces[parked->active];
@@ -546,12 +537,28 @@ new_window(struct swc_window *window)
 
 	c->window = window;
 	insert_column(s, c);
-	swc_window_set_handler(window, &handler, c);
+	swc_window_set_handler(window, &column_handler, c);
 	swc_window_set_tiled(window);
 	if (current)
 		select_column(current, c);
 	else if (!s->focus)
 		s->focus = c;
+}
+
+void
+click(struct swc_window *base)
+{
+	struct window *window = (struct window *)base;
+	if (window->handler != &column_handler)
+		return;
+	struct column *c = window->handler_data;
+	struct strip *s = c->strip;
+	struct monitor *m = s->monitor;
+	if (!m->screen || s != &m->spaces[m->active])
+		return;
+	if (!c->floating)
+		raise_floats(s);
+	select_column(s, c);
 }
 
 static void
@@ -640,7 +647,8 @@ destroy_screen(void *data)
 	origin = NULL;
 	swc_screen_set_handler(m->screen, &detached, NULL);
 	workspace_remove(m);
-	wl_event_source_remove(m->timer);
+	if (m->timer)
+		wl_event_source_remove(m->timer);
 	if (m->arrange_idle) {
 		wl_event_source_remove(m->arrange_idle);
 		m->arrange_idle = NULL;
@@ -689,10 +697,12 @@ new_screen(struct swc_screen *screen)
 	parked = NULL;
 	wl_list_insert(monitors.prev, &m->link);
 	m->screen = screen;
-	m->timer = wl_event_loop_add_timer(loop, animate, m);
-	if (!m->timer) {
-		perror("mare: timer");
-		exit(EXIT_FAILURE);
+	if (style.scroll_ms) {
+		m->timer = wl_event_loop_add_timer(loop, animate, m);
+		if (!m->timer) {
+			perror("mare: timer");
+			exit(EXIT_FAILURE);
+		}
 	}
 	swc_screen_set_handler(screen, &handler, m);
 	workspace_add(m);
@@ -829,6 +839,19 @@ adjust_size(int dx, int dy)
 }
 
 void
+cancel_swipe(void)
+{
+	struct strip *s = origin;
+	origin = NULL;
+	if (!s || s != &s->monitor->spaces[s->monitor->active])
+		return;
+	int offset = s->offset;
+	slide(s, s->target);
+	if (s->offset != offset)
+		paint(s);
+}
+
+void
 swipe(struct libinput_event *event)
 {
 	struct libinput_event_gesture *g = libinput_event_get_gesture_event(event);
@@ -839,6 +862,7 @@ swipe(struct libinput_event *event)
 		return;
 	switch (libinput_event_get_type(event)) {
 	case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+		cancel_swipe();
 		origin = s;
 		dx = dy = 0;
 		break;
@@ -852,25 +876,25 @@ swipe(struct libinput_event *event)
 		next = neighbor(s->focus, dx < 0 ? +1 : -1);
 		if (fabs(dx) > fabs(dy) && next && !next->floating) {
 			double t = fmin(1, fabs(dx) / (2.0 * SwipeThreshold));
-			wl_event_source_timer_update(s->monitor->timer, 0);
-			s->monitor->animating = false;
-			s->offset = s->target + lround(t * (reveal(next, s->target) - s->target));
-			paint(s);
+			int offset = s->target + lround(t * (reveal(next, s->target) - s->target));
+			stop_animation(s->monitor);
+			if (offset != s->offset) {
+				s->offset = offset;
+				paint(s);
+			}
 		}
 		break;
-	case LIBINPUT_EVENT_GESTURE_SWIPE_END:
-		if (s != origin)
-			return;
-		slide(s, s->target);
-		if (!style.scroll_ms)
-			paint(s);
-		if (libinput_event_gesture_get_cancelled(g))
+	case LIBINPUT_EVENT_GESTURE_SWIPE_END: {
+		bool same_strip = s == origin;
+		cancel_swipe();
+		if (!same_strip || libinput_event_gesture_get_cancelled(g))
 			break;
 		if (fabs(dy) > fabs(dx) && fabs(dy) >= SwipeThreshold)
 			switch_workspace(s->monitor, s->monitor->active + (dy < 0 ? 1 : -1), false);
 		else if (!s->fullscreen && fabs(dx) > fabs(dy) && fabs(dx) >= SwipeThreshold)
 			step(dx < 0 ? +1 : -1, false);
 		break;
+	}
 	default: break;
 	}
 }

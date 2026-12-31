@@ -303,6 +303,13 @@ command(int fd, uint32_t mask, void *data)
 	case 'h':
 		sample_workspace();
 		return 0;
+	case 'L':
+		swc_deactivate();
+		swc_activate();
+		printf("%zu %u\n", swc.seat->pointer->buttons.size / sizeof(struct button),
+		       swc.seat->keyboard->modifiers);
+		fflush(stdout);
+		return 0;
 	case 'F': {
 		struct column *col = current ? current->focus : NULL;
 		struct screen *screen = col ? (struct screen *)current->monitor->screen : NULL;
@@ -350,6 +357,9 @@ command(int fd, uint32_t mask, void *data)
 	}
 	case 'o': code = KEY_C; break;
 	case 'u': code = KEY_R; break;
+	case 'G': code = KEY_B; break;
+	case 'n': code = KEY_ENTER; break;
+	case 'M': code = KEY_D; break;
 	case 'm': code = KEY_M; break;
 	case 'q': code = KEY_Q; break;
 	case 't': code = KEY_SPACE; break;

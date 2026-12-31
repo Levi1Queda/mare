@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include "mare.h"
 #include "libswc/internal.h"
 #include "libswc/launch.h"
 
@@ -17,6 +18,13 @@ struct device {
 static struct wl_list devices = { &devices, &devices };
 static struct libseat *seat;
 static struct wl_event_source *source;
+static bool failed;
+
+bool
+seat_failed(void)
+{
+	return failed;
+}
 
 static void
 enable(struct libseat *s, void *data)
@@ -33,8 +41,19 @@ disable(struct libseat *s, void *data)
 	swc_deactivate();
 	if (libseat_disable_seat(s) < 0) {
 		perror("mare: libseat_disable_seat");
+		failed = true;
 		wl_display_terminate(swc.display);
 	}
+}
+
+static int
+dispatch_seat(int timeout)
+{
+	int result;
+	do {
+		result = libseat_dispatch(seat, timeout);
+	} while (result < 0 && errno == EINTR);
+	return result;
 }
 
 static int
@@ -42,8 +61,15 @@ dispatch(int fd, uint32_t mask, void *data)
 {
 	(void)fd;
 	(void)data;
-	if ((mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) || libseat_dispatch(seat, 0) < 0)
-		wl_display_terminate(swc.display);
+	if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
+		fputs("mare: lost connection to the seat\n", stderr);
+	} else if (dispatch_seat(0) < 0) {
+		perror("mare: libseat_dispatch");
+	} else {
+		return 0;
+	}
+	failed = true;
+	wl_display_terminate(swc.display);
 	return 0;
 }
 
@@ -52,19 +78,31 @@ launch_initialize(void)
 {
 	static const struct libseat_seat_listener listener = { enable, disable };
 
+	failed = false;
 	seat = libseat_open_seat(&listener, NULL);
 	if (!seat)
 		return false;
-	while (!swc.active) {
-		if (libseat_dispatch(seat, -1) < 0 && errno != EINTR)
+	while (!swc.active && !failed) {
+		if (dispatch_seat(-1) < 0) {
+			perror("mare: libseat_dispatch");
 			goto fail;
+		}
 	}
-	source = wl_event_loop_add_fd(swc.event_loop, libseat_get_fd(seat),
-	                              WL_EVENT_READABLE, dispatch, NULL);
-	if (source)
-		return true;
+	if (!failed) {
+		int fd = libseat_get_fd(seat);
+		if (fd < 0) {
+			perror("mare: libseat_get_fd");
+		} else {
+			source = wl_event_loop_add_fd(swc.event_loop, fd, WL_EVENT_READABLE, dispatch, NULL);
+			if (source)
+				return true;
+			perror("mare: seat event source");
+		}
+	}
 fail:
 	libseat_close_seat(seat);
+	seat = NULL;
+	swc.active = false;
 	return false;
 }
 
@@ -141,4 +179,6 @@ launch_finalize(void)
 	wl_list_for_each_safe(d, tmp, &devices, link)
 		launch_close_device(d->fd);
 	libseat_close_seat(seat);
+	seat = NULL;
+	swc.active = false;
 }

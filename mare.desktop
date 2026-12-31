@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Maré
+Comment=Scrolling Wayland compositor
+Exec=mare
+TryExec=mare
+Type=Application

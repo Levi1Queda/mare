@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+#include <time.h>
 #include "compat.h"
 #include "libswc/compositor.h"
 #include "libswc/internal.h"
@@ -36,6 +38,22 @@ compat_can_restore_window_focus(void)
 		return false;
 	struct compositor_view *view = swc.seat->keyboard->focus.view;
 	return !view || view->window;
+}
+
+void
+compat_release_buttons(void)
+{
+	if (!swc.seat)
+		return;
+	struct pointer *pointer = swc.seat->pointer;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	uint32_t time = now.tv_sec * 1000u + now.tv_nsec / 1000000;
+	while (pointer->buttons.size) {
+		struct button *button = pointer->buttons.data;
+		pointer_handle_button(pointer, time, button->press.value, WL_POINTER_BUTTON_STATE_RELEASED);
+	}
+	pointer_handle_frame(pointer);
 }
 
 bool

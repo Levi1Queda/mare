@@ -71,6 +71,39 @@ allocate(struct buffer *buf, int width)
 	wl_buffer_add_listener(buf->object, &listener, buf);
 }
 
+/* Both buffers contain complete frames. Damage only pixels changed since
+ * the previous commit when that frame is still available for comparison. */
+static void
+damage_frame(const struct bar *b, const struct buffer *buf)
+{
+	if (!b->last_buffer || buf == b->last_buffer) {
+		wl_surface_damage(b->surface, 0, 0, b->width, cfg.height);
+		return;
+	}
+	int left = b->width, top = cfg.height, right = 0, bottom = 0;
+	for (int y = 0; y < cfg.height; ++y) {
+		const uint32_t *old = b->last_buffer->pixels + y * b->width;
+		const uint32_t *new = buf->pixels + y * b->width;
+		if (memcmp(old, new, (size_t)b->width * sizeof *old) == 0)
+			continue;
+		if (top == cfg.height)
+			top = y;
+		bottom = y + 1;
+		for (int x = 0; x < left; ++x)
+			if (old[x] != new[x]) {
+				left = x;
+				break;
+			}
+		for (int x = b->width - 1; x >= right; --x)
+			if (old[x] != new[x]) {
+				right = x + 1;
+				break;
+			}
+	}
+	if (left < right)
+		wl_surface_damage(b->surface, left, top, right - left, bottom - top);
+}
+
 static void
 redraw(struct bar *b)
 {
@@ -82,13 +115,23 @@ redraw(struct bar *b)
 	if (!buf->object)
 		allocate(buf, b->width);
 	draw(b, buf->pixels);
-	struct wl_region *input = wl_compositor_create_region(compositor);
-	for (int i = 0; i < b->count; ++i)
-		wl_region_add(input, b->hits[i].x, 0, b->hits[i].width, cfg.height);
-	wl_surface_set_input_region(b->surface, input);
-	wl_region_destroy(input);
+	if (!b->last_buffer && !cfg.capsule) {
+		struct wl_region *opaque = wl_compositor_create_region(compositor);
+		wl_region_add(opaque, 0, 0, b->width, cfg.height);
+		wl_surface_set_opaque_region(b->surface, opaque);
+		wl_region_destroy(opaque);
+	}
+	if (b->input_dirty) {
+		struct wl_region *input = wl_compositor_create_region(compositor);
+		for (int i = 0; i < b->count; ++i)
+			wl_region_add(input, b->hits[i].x, 0, b->hits[i].width, cfg.height);
+		wl_surface_set_input_region(b->surface, input);
+		wl_region_destroy(input);
+		b->input_dirty = false;
+	}
 	wl_surface_attach(b->surface, buf->object, 0, 0);
-	wl_surface_damage(b->surface, 0, 0, b->width, cfg.height);
+	damage_frame(b, buf);
+	b->last_buffer = buf;
 	wl_surface_commit(b->surface);
 	buf->busy = true;
 	b->dirty = false;
@@ -102,8 +145,9 @@ reserve(struct bar *b)
 }
 
 static void
-reset_buffers(struct bar *b)
+free_buffers(struct bar *b)
 {
+	b->last_buffer = NULL;
 	for (size_t i = 0; i < LEN(b->buffers); ++i) {
 		struct buffer *buf = &b->buffers[i];
 		if (buf->object) {
@@ -112,7 +156,15 @@ reset_buffers(struct bar *b)
 			*buf = (struct buffer){0};
 		}
 	}
-	b->width = 0;
+}
+
+static void
+resize_bar(struct bar *b, int width)
+{
+	if (b->width == width)
+		return;
+	free_buffers(b);
+	b->width = width;
 }
 
 static void
@@ -125,7 +177,8 @@ unmap_layer(struct bar *b)
 	wl_surface_destroy(b->surface);
 	b->layer = NULL;
 	b->surface = NULL;
-	reset_buffers(b);
+	free_buffers(b);
+	b->width = 0;
 }
 
 static void
@@ -137,10 +190,7 @@ configure(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t serial,
 	zwlr_layer_surface_v1_ack_configure(layer, serial);
 	if (!width || width > 65536)
 		fail("invalid panel width");
-	if ((int)width != b->width) {
-		reset_buffers(b);
-		b->width = width;
-	}
+	resize_bar(b, width);
 	b->dirty = true;
 }
 
@@ -160,6 +210,7 @@ map_layer(struct bar *b)
 		.configure = configure, .closed = closed,
 	};
 	b->surface = wl_compositor_create_surface(compositor);
+	b->input_dirty = true;
 	wl_surface_set_user_data(b->surface, b);
 	b->layer = zwlr_layer_shell_v1_get_layer_surface(shell, b->surface, b->output->object,
 	                                                ZWLR_LAYER_SHELL_V1_LAYER_TOP, "marebar");
@@ -201,6 +252,7 @@ toggle(void)
 		if (hidden) {
 			wl_surface_attach(b->surface, NULL, 0, 0);
 			wl_surface_commit(b->surface);
+			free_buffers(b);
 			b->pointer = -1;
 		}
 		b->dirty = true;
@@ -215,9 +267,7 @@ docked(void *data, struct swc_panel *panel, uint32_t length)
 	(void)panel;
 	if (length <= 2u * cfg.margin || length > 65536)
 		fail("output width is incompatible with margins");
-	if (b->width != (int)length - 2 * cfg.margin)
-		reset_buffers(b);
-	b->width = length - 2 * cfg.margin;
+	resize_bar(b, length - 2 * cfg.margin);
 	reserve(b);
 	b->dirty = true;
 }
@@ -250,6 +300,7 @@ dock(struct bar *b)
 	static const struct swc_panel_listener listener = { .docked = docked };
 	static const struct wl_surface_listener surface_listener = { .enter = enter, .leave = leave };
 	b->surface = wl_compositor_create_surface(compositor);
+	b->input_dirty = true;
 	wl_surface_add_listener(b->surface, &surface_listener, b);
 	b->panel = swc_panel_manager_create_panel(manager, b->surface);
 	swc_panel_add_listener(b->panel, &listener, b);
@@ -270,7 +321,7 @@ destroy_bar(struct bar *b)
 	if (b->layer)
 		unmap_layer(b);
 	if (b->screen) {
-		reset_buffers(b);
+		free_buffers(b);
 		swc_screen_destroy(b->screen);
 	}
 	wl_list_remove(&b->link);
@@ -464,19 +515,24 @@ run(int signals)
 	bool clean = false;
 	const char *fifo = enabled(Columns) ? getenv("MARE_COLUMNS") : NULL;
 	time_t retry = 0;
-	time_t next = 0;
+	time_t next_clock = 0, next_system = 0;
+	bool clock_enabled = enabled(Clock);
 	bool monitor = enabled(Network) || enabled(Battery);
 	for (;;) {
 		struct bar *b;
 		time_t now = time(NULL);
-		bool dirty = update_clock(now);
+		bool dirty = false;
+		if (!hidden && clock_enabled && (now >= next_clock || next_clock - now > cfg.tick)) {
+			dirty = update_clock(now);
+			next_clock = now + cfg.tick - now % cfg.tick;
+		}
 		if (fifo && *fifo && columns.fd < 0 && (now >= retry || retry - now > 1)) {
 			columns.fd = open(fifo, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 			retry = now + 1;
 		}
-		if (monitor && (now >= next || next - now > cfg.interval)) {
+		if (!hidden && monitor && (now >= next_system || next_system - now > cfg.interval)) {
 			dirty |= update_system();
-			next = now + cfg.interval;
+			next_system = now + cfg.interval;
 		}
 		if (dirty)
 			invalidate();
@@ -497,9 +553,9 @@ run(int signals)
 				break;
 			fds[0].events |= POLLOUT;
 		}
-		int timeout = enabled(Clock) ? cfg.tick - now % cfg.tick : -1;
-		if (monitor && (timeout < 0 || next - now < timeout))
-			timeout = next - now;
+		int timeout = !hidden && clock_enabled ? next_clock - now : -1;
+		if (!hidden && monitor && (timeout < 0 || next_system - now < timeout))
+			timeout = next_system - now;
 		if (fifo && *fifo && columns.fd < 0 && (timeout < 0 || timeout > 1))
 			timeout = 1;
 		if (poll(fds, LEN(fds), timeout < 0 ? -1 : timeout * 1000) < 0) {
@@ -511,11 +567,11 @@ run(int signals)
 			struct signalfd_siginfo info;
 			if (read(signals, &info, sizeof info) != sizeof info)
 				break;
-			if (info.ssi_signo == SIGUSR1)
-				toggle();
-			else if (info.ssi_signo == SIGHUP)
-				next = 0;
-			else {
+			if (info.ssi_signo == SIGUSR1 || info.ssi_signo == SIGHUP) {
+				if (info.ssi_signo == SIGUSR1)
+					toggle();
+				next_clock = next_system = 0;
+			} else {
 				clean = true;
 				break;
 			}

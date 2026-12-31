@@ -8,6 +8,10 @@
 
 static FT_Library library;
 static FT_Face face;
+static struct {
+	int pixels;
+	bool valid;
+} advances[128];
 
 static bool
 font_size(unsigned pixels)
@@ -42,8 +46,10 @@ font_open(void)
 	FcDefaultSubstitute(pattern);
 	FcPattern *match = FcFontMatch(NULL, pattern, &result);
 	FcPatternDestroy(pattern);
-	if (!match)
+	if (!match) {
+		FcFini();
 		return false;
+	}
 	FcChar8 *path;
 	int index = 0;
 	double size = 13;
@@ -55,6 +61,8 @@ font_open(void)
 	          !FT_New_Face(library, (const char *)path, index, &face) &&
 	          font_size((unsigned)(size + 0.5));
 	FcPatternDestroy(match);
+	FcFini();
+	memset(advances, 0, sizeof advances);
 	return ok;
 }
 
@@ -67,7 +75,6 @@ font_close(void)
 	if (library)
 		FT_Done_FreeType(library);
 	library = NULL;
-	FcFini();
 }
 
 static uint32_t
@@ -96,6 +103,11 @@ text(const char *str, uint32_t *pixels, int stride, int left, int right, uint32_
 		}
 		str += n;
 		len -= n;
+		bool measure_ascii = !pixels && ch < LEN(advances);
+		if (measure_ascii && advances[ch].valid) {
+			x += advances[ch].pixels;
+			continue;
+		}
 		if (FT_Load_Char(face, ch, pixels ? FT_LOAD_RENDER : FT_LOAD_DEFAULT))
 			continue;
 		FT_GlyphSlot glyph = face->glyph;
@@ -121,7 +133,12 @@ text(const char *str, uint32_t *pixels, int stride, int left, int right, uint32_
 				}
 			}
 		}
-		x += glyph->advance.x >> 6;
+		int advance = glyph->advance.x >> 6;
+		if (measure_ascii) {
+			advances[ch].pixels = advance;
+			advances[ch].valid = true;
+		}
+		x += advance;
 	}
 	return x - left;
 }
@@ -245,11 +262,15 @@ paint(struct bar *bar, uint32_t *pixels, struct row *r, int start, int end)
 		}
 		it->hit.x = x;
 		it->hit.width = stop - x;
-		bar->hits[bar->count++] = it->hit;
-		for (int y = inset; y < cfg.height - inset; ++y) {
-			uint32_t *row = pixels + y * bar->width;
-			for (int j = x; j < stop; ++j)
-				row[j] = 0xff000000 | bg;
+		struct hit *previous = &bar->hits[bar->count++];
+		bar->input_dirty |= previous->x != x || previous->width != it->hit.width;
+		*previous = it->hit;
+		if (bg != cfg.bg) {
+			for (int y = inset; y < cfg.height - inset; ++y) {
+				uint32_t *row = pixels + y * bar->width;
+				for (int j = x; j < stop; ++j)
+					row[j] = 0xff000000 | bg;
+			}
 		}
 		if (m == Menu && cfg.menu_icon)
 			icon(pixels, bar->width, x + it->pad, stop);
@@ -306,12 +327,14 @@ draw(struct bar *bar, uint32_t *pixels)
 	char columns[32] = {0};
 	if (status.total)
 		snprintf(columns, sizeof columns, "%d/%d", status.current, status.total);
+	int previous_count = bar->count;
 	bar->count = 0;
 	if (cfg.capsule) {
 		memset(pixels, 0, (size_t)bar->width * cfg.height * sizeof *pixels);
 		for (int i = 0; i < Zones; ++i)
 			build_row(&rows[Center], i, bar->output, columns);
 		draw_capsule(bar, pixels, &rows[Center]);
+		bar->input_dirty |= previous_count != bar->count;
 		return;
 	}
 	for (int i = 0; i < bar->width * cfg.height; ++i)
@@ -337,4 +360,5 @@ draw(struct bar *bar, uint32_t *pixels)
 	paint(bar, pixels, &rows[Left], 0, l);
 	paint(bar, pixels, &rows[Center], x, x + c);
 	paint(bar, pixels, &rows[Right], w - r, w);
+	bar->input_dirty |= previous_count != bar->count;
 }

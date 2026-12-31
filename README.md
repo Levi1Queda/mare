@@ -1,6 +1,6 @@
 <img align="right" src="assets/icon.png" width="64" alt="">
 
-# Maré 0.3.0-dev.1
+# Maré 0.4.0
 
 A scrolling Wayland compositor for Linux and FreeBSD. Open two windows and each gets
 half the screen. Open a third and the viewport slides to bring it into
@@ -23,6 +23,10 @@ type, a compact marebar capsule and asymmetric window placement.
 > Start from a local TTY or a login manager. The in-memory test backend
 > does not exercise physical display modes or seat switching. Display hotplug
 > is experimental on the default fork and still needs hardware validation.
+
+0.4 is the last release before 1.0. It clears held pointer buttons and cancels
+drags and gestures when the session becomes inactive. The compositor also
+cleans up and exits with an error if it loses its connection to the seat.
 
 ## Build
 
@@ -130,7 +134,8 @@ PATH="$PWD/vendor/marebar/build:$PATH" ./build/mare
 Maré looks for `marebar` on `PATH`. Set `MAREBAR` to a different executable
 or use `MAREBAR= ./build/mare` to start without a bar. Custom bars can read
 the focused column from `MARE_COLUMNS` and send navigation signals to
-`MARE_PID`.
+`MARE_PID`. If the bar exits, press **Super+B** to start it again.
+Launch failures are logged with the program name and the compositor keeps running.
 
 ## Controls
 
@@ -154,7 +159,7 @@ the focused column from `MARE_COLUMNS` and send navigation signals to
 | Super + F | Toggle fullscreen within the usable area |
 | Super + 1–9 or ↑ / ↓ | Switch to a numbered or adjacent workspace |
 | Add Shift to a workspace shortcut | Move the focused window and follow it |
-| Super + B | Toggle marebar and its reserved space |
+| Super + B | Toggle marebar and its reserved space, or restart the bar after it exits |
 | Super + Q | Close the focused window |
 | Super + Shift + E | End the session |
 
@@ -176,16 +181,19 @@ make install PREFIX="$HOME/.local"
 "$HOME/.local/bin/mare" -v
 ```
 
-Add `$HOME/.local/bin` to your session's `PATH`. This installs the `mare`
-executable and license notices. To use a login manager, configure it to
-run the installed executable. Use `make -C vendor/marebar install
-PREFIX="$HOME/.local"` to install the bar. To remove Maré, run
-`make uninstall PREFIX="$HOME/.local"` with the same prefix.
+Add `$HOME/.local/bin` to your session's `PATH`. `make install` installs
+the executable, license notices and the Wayland session entry. To select
+**Maré** in a login manager, use a system prefix it searches. For example,
+`sudo make install PREFIX=/usr` places the entry in `/usr/share/wayland-sessions`
+and the executable on the system `PATH`. Install the bar separately with
+`make -C vendor/marebar install PREFIX="$HOME/.local"`. To remove Maré,
+run `make uninstall` with the same prefix.
 
 ## Verify and package
 
-- `make check` verifies the version and checks device cleanup with a
-  simulated seat. On the fork it also tests DRM connector enumeration,
+- `make check` verifies the version and exercises seat deactivation, resumption,
+  connection loss and device cleanup with a simulated seat. On the fork it also
+  tests DRM connector enumeration,
   delayed detection, rollback after failed mode changes and late page flips
   with simulated hardware. It checks that each display can repaint while
   the other waits for a page flip.
@@ -202,6 +210,9 @@ PREFIX="$HOME/.local"` to install the bar. To remove Maré, run
   workspace events and the bar FIFO. The fork also checks mode changes
   in place and removal with three outputs. For hotplug, upstream drives
   the compositor callbacks on fixed outputs.
+  Both variants simulate leaving the seat mid-drag and check focus, fresh
+  input, failed client launches, bar restart and FIFO and socket cleanup
+  on SIGTERM.
   These tests require Bash, Foot, the development files for
   `wayland-client` and the default bindings and layout.
 - `make check-both` runs `check` and `check-ui` against upstream and the
@@ -220,6 +231,18 @@ PREFIX="$HOME/.local"` to install the bar. To remove Maré, run
   for offline builds, plus the desktop profiles and marebar source. The
   system build dependencies are still required.
 - `make clean` clears build output and downloaded sources.
+
+## Before 1.0
+
+Validate on hardware with the maintained fork. Start from a TTY and from a
+login manager, visit another VT during a drag, suspend and resume, and
+reconnect a keyboard, mouse and display. Verify the picture, focus and
+input after each return. Exit with **Super+Shift+E** and with SIGTERM, then
+start again. Record the GPU, driver and seat backend along with the results.
+
+Test Foot, Fuzzel, Thunar, Firefox in native Wayland mode and a native Qt
+client. Check menus and dialogs, copy and paste between applications,
+fullscreen and focus after closing the active window.
 
 ## See also
 
